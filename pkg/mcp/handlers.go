@@ -532,7 +532,7 @@ func (s *Server) runCrawlJob(job *Job, lock *sitelock.Lock, siteCfg *config.Site
 		appCfgCopy.EnableIncremental = true
 	}
 
-	crawlerCtx, cancelCrawl := context.WithCancel(jobCtx)
+	crawlerCtx, cancelCrawl := crawler.WithCrawlTimeout(jobCtx, s.cfg.AppConfig.GlobalCrawlTimeout)
 	defer cancelCrawl()
 
 	// Run GC under crawlerCtx, not jobCtx: jobCtx is only cancelled on
@@ -580,6 +580,8 @@ func (s *Server) runCrawlJob(job *Job, lock *sitelock.Lock, siteCfg *config.Site
 		switch {
 		case errors.Is(err, context.Canceled):
 			s.jobManager.UpdateStatus(job.ID, JobStatusCancelled, "")
+		case errors.Is(err, context.DeadlineExceeded) && s.cfg.AppConfig.GlobalCrawlTimeout > 0:
+			s.jobManager.UpdateStatus(job.ID, JobStatusFailed, fmt.Sprintf("crawl timed out after %v (global_crawl_timeout); crawl_site with incremental:true continues it", s.cfg.AppConfig.GlobalCrawlTimeout))
 		case errors.As(err, &lossy):
 			s.jobManager.SetRefused(job.ID, lossy.Reason)
 			s.jobManager.UpdateStatus(job.ID, JobStatusFailed, lossy.Error()+". "+lossy.Hint("mcp"))

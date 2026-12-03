@@ -459,3 +459,19 @@ func runCrawlJobLocked(t *testing.T, s *Server, job *Job, siteCfg *config.SiteCo
 	defer func() { _ = l.Unlock() }()
 	s.runCrawlJob(job, l, siteCfg, siteKey, allowShrink)
 }
+
+func TestCrawlSite_GlobalCrawlTimeoutFailsTheJob(t *testing.T) {
+	s, _, _ := newCrawlJobServerWith(t, "docs", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	s.cfg.AppConfig.GlobalCrawlTimeout = 300 * time.Millisecond
+
+	_, started := callJSON(t, s.handleCrawlSite, map[string]any{"site_key": "docs"})
+	require.Equal(t, "started", started["status"])
+	id := started["job_id"].(string)
+	require.Eventually(t, func() bool { return isTerminalStatus(s.jobManager.GetJob(id).Status) }, 20*time.Second, 10*time.Millisecond)
+	job := s.jobManager.GetJob(id)
+	assert.Equal(t, JobStatusFailed, job.Status)
+	assert.Equal(t, "crawl timed out after 300ms (global_crawl_timeout); crawl_site with incremental:true continues it", job.ErrorMessage)
+	waitForSiteReleased(t, s, "docs")
+}

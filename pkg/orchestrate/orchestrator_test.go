@@ -181,3 +181,23 @@ func TestRun_DuplicateSiteKeyCrawlsOnce(t *testing.T) {
 	}
 	assert.Equal(t, 1, busy, "the second goroutine for the same site finds it locked")
 }
+
+func TestRun_GlobalCrawlTimeoutStopsEachSite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	cfg := lockTestConfig(t, srv)
+	cfg.GlobalCrawlTimeout = 300 * time.Millisecond
+
+	start := time.Now()
+	results := NewOrchestrator(context.Background(), cfg, []string{"fixture", "busy"}, false, silentLogger()).Run()
+
+	assert.Less(t, time.Since(start), 20*time.Second)
+	require.Len(t, results, 2)
+	for _, r := range results {
+		assert.False(t, r.Success, r.SiteKey)
+		require.ErrorIs(t, r.Error, context.DeadlineExceeded, r.SiteKey)
+		assert.Contains(t, r.Error.Error(), "crawl timed out after 300ms (global_crawl_timeout)", r.SiteKey)
+	}
+}

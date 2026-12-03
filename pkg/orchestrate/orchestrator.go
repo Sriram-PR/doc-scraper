@@ -150,7 +150,7 @@ func (o *Orchestrator) crawlSite(siteKey string) SiteResult {
 	// Deferred before the store's Close, so it runs after it.
 	defer func() { _ = lock.Unlock() }()
 
-	siteCtx, siteCancel := context.WithCancel(o.ctx)
+	siteCtx, siteCancel := crawler.WithCrawlTimeout(o.ctx, o.appCfg.GlobalCrawlTimeout)
 	defer siteCancel()
 
 	stage, store, err := crawler.OpenStagedStore(siteCtx, o.appCfg, lock, o.resume, o.log)
@@ -192,7 +192,7 @@ func (o *Orchestrator) crawlSite(siteKey string) SiteResult {
 
 	o.log.Info(fmt.Sprintf("Starting crawl for site '%s'", siteKey))
 	if err := c.Run(o.resume); err != nil {
-		result.Error = err
+		result.Error = crawler.TimeoutError(err, o.appCfg.GlobalCrawlTimeout)
 		result.Success = false
 		var lossy *crawler.LossyCrawlError
 		if errors.As(err, &lossy) {
