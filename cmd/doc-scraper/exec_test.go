@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -300,4 +301,37 @@ func TestExecuteCrawl_BusySiteFailsWithoutTouchingStaging(t *testing.T) {
 	for _, m := range markers {
 		assert.FileExists(t, m, "a busy crawl must not discard the running crawl's staging")
 	}
+}
+
+func TestExecuteCrawl_Latin1PageIsSavedAsUTF8(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+		_, _ = w.Write([]byte("<html><head><title>caf\xe9</title></head><body><main><h1>caf\xe9 na\xefve</h1><p>r\xe9sum\xe9 of the page</p></main></body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+	cfgPath, outDir, _ := writeCrawlConfig(t, srv.URL, "")
+
+	require.Equal(t, 0, executeCrawl(cfgPath, "fixture", "error", pkglog.FormatText, "", false, false, false, false))
+
+	var md []byte
+	_ = filepath.Walk(outDir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && strings.HasSuffix(path, ".md") {
+			md, _ = os.ReadFile(path)
+		}
+		return nil
+	})
+	require.NotEmpty(t, md)
+	assert.True(t, utf8.Valid(md), "%q", md)
+	assert.Contains(t, string(md), "title: café\n")
+	assert.Contains(t, string(md), "# café naïve")
+	assert.Contains(t, string(md), "résumé of the page")
+
+	jsonl, err := os.ReadFile(filepath.Join(outDir, "fixture", "pages.jsonl"))
+	require.NoError(t, err)
+	assert.Contains(t, string(jsonl), "café naïve")
+	assert.NotContains(t, string(jsonl), "�")
 }

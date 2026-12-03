@@ -339,6 +339,7 @@ func (s *Server) fetchPage(ctx context.Context, urlStr string, selector cascadia
 		return "", "", mcp.NewToolResultError(fmt.Sprintf("%s exceeds max_page_size_bytes (%d bytes)", clipInput(urlStr), maxPageSize))
 	}
 
+	bodyBytes = fetch.DecodeHTML(bodyBytes, resp.Header.Get("Content-Type"))
 	doc, release, err := pagebudget.Shared.Parse(ctx, bodyBytes)
 	if errors.Is(err, pagebudget.ErrPageTooComplex) {
 		return "", "", mcp.NewToolResultError(fmt.Sprintf("%s is too complex to convert: %v", clipInput(urlStr), err))

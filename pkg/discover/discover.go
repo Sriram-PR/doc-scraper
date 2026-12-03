@@ -169,6 +169,7 @@ func (d *Discoverer) fetchPage(ctx context.Context, seed *url.URL) (*goquery.Doc
 	if pages == nil {
 		pages = pagebudget.Shared
 	}
+	body = fetch.DecodeHTML(body, resp.Header.Get("Content-Type"))
 	doc, release, err := pages.Parse(ctx, body)
 	if err == nil && d.pages == nil {
 		// Outside a reservation the document is not tracked once parsed.

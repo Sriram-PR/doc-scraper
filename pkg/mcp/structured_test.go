@@ -672,3 +672,17 @@ func TestHandleGetPage_AFailedFetchIsNotCached(t *testing.T) {
 	assert.Contains(t, got, "cached_at")
 	assert.Equal(t, int32(2), hits.Load())
 }
+
+func TestHandleGetPage_DecodesShiftJIS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=shift_jis")
+		_, _ = w.Write([]byte("<html><head><title>\x93\xfa\x96\x7b</title></head><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+	s, _ := newTestServer(t, "docs", "docs.example.com")
+	s.cfg.AppConfig.HTTPClientSettings = config.HTTPClientConfig{Timeout: 10 * time.Second, AllowPrivateNetworks: true}
+
+	_, got := callPage(t, s.handleGetPage, map[string]any{"url": srv.URL + "/p"})
+	assert.Equal(t, "日本", got["title"])
+	assert.Equal(t, "日本語", got["content"])
+}

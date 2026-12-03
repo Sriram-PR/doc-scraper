@@ -586,3 +586,19 @@ func TestDiscoverer_HostCaseIsNotCrossHost(t *testing.T) {
 	assert.NotContains(t, joined, "redirected to")
 	assert.NotContains(t, joined, "canonical URL points to")
 }
+
+func TestDiscoverer_DecodesLatin1Seed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/docs/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+		_, _ = w.Write([]byte("<html><head><title>caf\xe9</title></head><body><main><h1>caf\xe9</h1><p>r\xe9sum\xe9</p></main></body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+
+	r, err := testDiscoverer(srv).Run(context.Background(), srv.URL+"/docs/")
+	require.NoError(t, err)
+	assert.Equal(t, "café", r.PageTitle)
+}

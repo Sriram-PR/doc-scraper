@@ -1443,7 +1443,7 @@ func (c *Crawler) fetchAndValidatePage(reqURLString string, originalParsedURL *u
 	return finalURL, resp, nil
 }
 
-// readBody reads resp.Body, closing it when done.
+// readBody reads resp.Body as UTF-8, closing it when done.
 func (c *Crawler) readBody(resp *http.Response, finalURL *url.URL, taskLog *slog.Logger) ([]byte, error) {
 	taskLog.Debug(fmt.Sprintf("Reading response body from: %s", finalURL.String()))
 	defer resp.Body.Close()
@@ -1458,7 +1458,7 @@ func (c *Crawler) readBody(resp *http.Response, finalURL *url.URL, taskLog *slog
 		return nil, fmt.Errorf("%w: %w: '%s' (%d > %d bytes)", utils.ErrResponseBodyRead, utils.ErrPageTooLarge, finalURL.String(), len(bodyBytes), maxPageSize)
 	}
 	taskLog.Debug(fmt.Sprintf("Read %d bytes from response body of %s", len(bodyBytes), finalURL.String()))
-	return bodyBytes, nil
+	return fetch.DecodeHTML(bodyBytes, resp.Header.Get("Content-Type")), nil
 }
 
 // parseBody parses body through the shared page budget; release must be
