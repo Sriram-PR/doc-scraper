@@ -3,12 +3,14 @@ package fetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -585,4 +587,96 @@ func TestFetchWithRetry_RetryAfterPausesTheHost(t *testing.T) {
 	rl.ApplyDelay(context.Background(), req.URL.Hostname(), 0)
 	assert.GreaterOrEqual(t, time.Since(start), 800*time.Millisecond, "another worker waits out the host's Retry-After")
 	require.NoError(t, <-done)
+}
+
+// resetOnceServer drops the connection halfway through the body on the first request.
+func resetOnceServer(t *testing.T, body string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s", len(body), body[:len(body)/2])
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return server, &attempts
+}
+
+func TestFetchPage_RetriesABodyCutShort(t *testing.T) {
+	const body = "<html><body><p>the whole page, every byte of it</p></body></html>"
+	server, attempts := resetOnceServer(t, body)
+	fetcher := NewFetcher(testClient(), testConfig(2), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+
+	resp, got, err := fetcher.FetchPage(req, context.Background(), 1<<20, nil)
+	require.NoError(t, err)
+	assert.Equal(t, body, string(got))
+	assert.Equal(t, "text/html", resp.Header.Get("Content-Type"))
+	assert.Equal(t, int32(2), attempts.Load())
+}
+
+func TestFetchPage_OversizedBodyIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.WriteString(w, strings.Repeat("x", 100))
+	}))
+	t.Cleanup(server.Close)
+	fetcher := NewFetcher(testClient(), testConfig(2), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+
+	_, _, err := fetcher.FetchPage(req, context.Background(), 10, nil)
+	require.ErrorIs(t, err, utils.ErrPageTooLarge)
+	require.ErrorIs(t, err, utils.ErrResponseBodyRead)
+	assert.Contains(t, err.Error(), "(11 > 10 bytes)", "reports what it read, as the crawler did")
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestFetchPage_RejectedResponseIsNotReadOrRetried(t *testing.T) {
+	var attempts atomic.Int32
+	var served atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/pdf")
+		n, _ := io.WriteString(w, strings.Repeat("x", 4<<20))
+		served.Add(int64(n))
+	}))
+	t.Cleanup(server.Close)
+	fetcher := NewFetcher(testClient(), testConfig(2), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	refused := errors.New("not html")
+
+	resp, body, err := fetcher.FetchPage(req, context.Background(), 8<<20, func(r *http.Response) error {
+		if r.Header.Get("Content-Type") == "application/pdf" {
+			return refused
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, refused)
+	assert.Equal(t, "not html", err.Error())
+	assert.Nil(t, resp)
+	assert.Nil(t, body)
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestFetchPage_NotFoundComesBackWithItsStatus(t *testing.T) {
+	server, _ := mockServer(t, []int{http.StatusNotFound})
+	fetcher := NewFetcher(testClient(), testConfig(2), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+
+	resp, body, err := fetcher.FetchPage(req, context.Background(), 1<<20, nil)
+	require.ErrorIs(t, err, utils.ErrClientHTTPError)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	assert.Nil(t, body)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -45,7 +44,7 @@ type Crawler struct {
 
 	store            storage.VisitedStore
 	pq               *queue.ThreadSafePriorityQueue
-	fetcher          fetch.HTTPFetcher
+	fetcher          fetch.PageFetcher
 	robotsHandler    *fetch.RobotsHandler
 	rateLimiter      *fetch.RateLimiter
 	sitemapProcessor *sitemap.SitemapProcessor
@@ -130,7 +129,7 @@ func NewCrawlerWithOptions(
 	siteKey string,
 	baseLogger *slog.Logger,
 	store storage.VisitedStore,
-	fetcher fetch.HTTPFetcher,
+	fetcher fetch.PageFetcher,
 	rateLimiter *fetch.RateLimiter,
 	crawlCtx context.Context,
 	cancelCrawl context.CancelFunc,
@@ -1032,8 +1031,7 @@ func (c *Crawler) processSinglePageTask(workItem models.WorkItem, workerLog *slo
 		return
 	}
 
-	finalURL, resp, fetchErr := c.fetchAndValidatePage(currentURL, parsedOriginalURL, taskLog)
-	// fetchAndValidatePage closes resp.Body on error if resp is not nil.
+	finalURL, resp, bodyBytes, fetchErr := c.fetchPage(currentURL, parsedOriginalURL, taskLog) //nolint:bodyclose // fetchPage returns the response with its body closed
 	if handleTaskError(fetchErr) {
 		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
 			gone = true
@@ -1041,12 +1039,6 @@ func (c *Crawler) processSinglePageTask(workItem models.WorkItem, workerLog *slo
 		return
 	}
 	redirected, fetchedURL = parse.CanonicalURL(finalURL) != normalizedURLString, finalURL
-	// If successful, resp.Body is open and passed to the next stage.
-
-	bodyBytes, readErr := c.readBody(resp, finalURL, taskLog) // Closes resp.Body
-	if handleTaskError(readErr) {
-		return
-	}
 	// The request is done; holding request slots while waiting for the page
 	// budget could starve image downloads of a page that holds the budget.
 	cleanupResources()
@@ -1354,35 +1346,10 @@ func (c *Crawler) acquireResources(host string, taskLog *slog.Logger) (cleanupFu
 	return cleanupFunc, nil
 }
 
-// fetchAndValidatePage performs the HTTP GET request with retries and validates the response.
-// It handles redirects and ensures the final URL is within scope and allowed by robots.txt.
-// If successful, returns the final URL and an open http.Response (caller must close Body).
-// On error, it ensures resp.Body is closed if resp is not nil.
-func (c *Crawler) fetchAndValidatePage(reqURLString string, originalParsedURL *url.URL, taskLog *slog.Logger) (finalURL *url.URL, resp *http.Response, err error) {
-	taskLog.Debug(fmt.Sprintf("Fetching page: %s", reqURLString))
-
-	req, reqErr := http.NewRequestWithContext(c.crawlCtx, http.MethodGet, reqURLString, nil)
-	if reqErr != nil {
-		return nil, nil, fmt.Errorf("%w: creating request for '%s': %w", utils.ErrRequestCreation, reqURLString, reqErr)
-	}
-	req.Header.Set("User-Agent", c.resolved.UserAgent)
-
-	resp, fetchErr := c.fetcher.FetchWithRetry(req, c.crawlCtx)
-
-	if fetchErr != nil {
-		// A 4xx comes back with its body open; the caller still reads the status code.
-		if resp != nil {
-			fetch.DrainAndClose(resp)
-		}
-		return nil, resp, fetchErr
-	}
-	// If fetchErr is nil, we have a successful 2xx response, and resp.Body is open.
-
-	finalURL = resp.Request.URL // URL after any redirects handled by the HTTP client
-	if finalURL.String() != reqURLString {
-		taskLog = taskLog.With("final_url", finalURL.String())
-		taskLog.Info("URL redirected.")
-	}
+// validateResponse checks a 2xx response's final URL and Content-Type before
+// its body is read.
+func (c *Crawler) validateResponse(resp *http.Response, originalParsedURL *url.URL, taskLog *slog.Logger) error {
+	finalURL := resp.Request.URL
 	taskLog.Debug("Validating final URL scope and policies...")
 
 	finalHost := finalURL.Hostname()
@@ -1392,18 +1359,14 @@ func (c *Crawler) fetchAndValidatePage(reqURLString string, originalParsedURL *u
 	}
 
 	if !parse.SameHost(finalHost, c.siteCfg.AllowedDomain) || !strings.HasPrefix(finalPath, c.siteCfg.AllowedPathPrefix) {
-		err = fmt.Errorf("%w: redirected URL '%s' out of scope (Expected Domain: '%s', Path Prefix: '%s')",
+		return fmt.Errorf("%w: redirected URL '%s' out of scope (Expected Domain: '%s', Path Prefix: '%s')",
 			utils.ErrScopeViolation, finalURL.String(), c.siteCfg.AllowedDomain, c.siteCfg.AllowedPathPrefix)
-		fetch.DrainAndClose(resp)
-		return finalURL, nil, err // resp body is now closed; return a nil response
 	}
 
 	for _, pattern := range c.compiledDisallowedPatterns {
 		if pattern.MatchString(finalURL.Path) {
-			err = fmt.Errorf("%w: redirected URL '%s' matches disallowed pattern '%s'",
+			return fmt.Errorf("%w: redirected URL '%s' matches disallowed pattern '%s'",
 				utils.ErrScopeViolation, finalURL.String(), pattern.String())
-			fetch.DrainAndClose(resp)
-			return finalURL, nil, err
 		}
 	}
 
@@ -1412,10 +1375,8 @@ func (c *Crawler) fetchAndValidatePage(reqURLString string, originalParsedURL *u
 		taskLog.Debug(fmt.Sprintf("Host changed due to redirect (%s -> %s), re-checking robots.txt for final URL.",
 			originalParsedURL.Hostname(), finalHost))
 		if !c.robotsHandler.TestAgent(finalURL, c.resolved.UserAgent, c.crawlCtx) {
-			err = fmt.Errorf("%w: redirected URL '%s' disallowed by robots.txt on new host",
+			return fmt.Errorf("%w: redirected URL '%s' disallowed by robots.txt on new host",
 				utils.ErrRobotsDisallowed, finalURL.String())
-			fetch.DrainAndClose(resp)
-			return finalURL, nil, err
 		}
 	}
 
@@ -1431,33 +1392,45 @@ func (c *Crawler) fetchAndValidatePage(reqURLString string, originalParsedURL *u
 			strings.HasPrefix(ctLower, "application/gzip") ||
 			strings.HasPrefix(ctLower, "application/pdf") ||
 			strings.HasPrefix(ctLower, "application/octet-stream") {
-			fetch.DrainAndClose(resp)
-			return finalURL, nil, fmt.Errorf("%w: '%s' for '%s'", utils.ErrNonHTMLContent, contentType, finalURL.String())
+			return fmt.Errorf("%w: '%s' for '%s'", utils.ErrNonHTMLContent, contentType, finalURL.String())
 		}
 		// Ambiguous types (text/plain, etc.) -- warn but proceed
 		taskLog.Warn(fmt.Sprintf("Unexpected Content-Type '%s' for '%s'. Proceeding with parsing attempt.", contentType, finalURL.String()))
 	}
 
 	taskLog.Debug("Fetch and validation successful.")
-	return finalURL, resp, nil
+	return nil
 }
 
-// readBody reads resp.Body as UTF-8, closing it when done.
-func (c *Crawler) readBody(resp *http.Response, finalURL *url.URL, taskLog *slog.Logger) ([]byte, error) {
-	taskLog.Debug(fmt.Sprintf("Reading response body from: %s", finalURL.String()))
-	defer resp.Body.Close()
+// fetchPage fetches a page and reads its body as UTF-8. A response that
+// fails validation is rejected before its body is read.
+func (c *Crawler) fetchPage(reqURLString string, originalParsedURL *url.URL, taskLog *slog.Logger) (finalURL *url.URL, resp *http.Response, body []byte, err error) {
+	taskLog.Debug(fmt.Sprintf("Fetching page: %s", reqURLString))
 
-	maxPageSize := c.resolved.MaxPageSizeBytes
-	limitedReader := io.LimitReader(resp.Body, maxPageSize+1) // +1 to detect exceeding the limit
-	bodyBytes, readErr := io.ReadAll(limitedReader)
-	if readErr != nil {
-		return nil, fmt.Errorf("%w: reading body from '%s': %w", utils.ErrResponseBodyRead, finalURL.String(), readErr)
+	req, reqErr := http.NewRequestWithContext(c.crawlCtx, http.MethodGet, reqURLString, nil)
+	if reqErr != nil {
+		return nil, nil, nil, fmt.Errorf("%w: creating request for '%s': %w", utils.ErrRequestCreation, reqURLString, reqErr)
 	}
-	if int64(len(bodyBytes)) > maxPageSize {
-		return nil, fmt.Errorf("%w: %w: '%s' (%d > %d bytes)", utils.ErrResponseBodyRead, utils.ErrPageTooLarge, finalURL.String(), len(bodyBytes), maxPageSize)
+	req.Header.Set("User-Agent", c.resolved.UserAgent)
+
+	accept := func(r *http.Response) error {
+		finalURL = r.Request.URL
+		return c.validateResponse(r, originalParsedURL, taskLog)
 	}
-	taskLog.Debug(fmt.Sprintf("Read %d bytes from response body of %s", len(bodyBytes), finalURL.String()))
-	return fetch.DecodeHTML(bodyBytes, resp.Header.Get("Content-Type")), nil
+	resp, body, err = c.fetcher.FetchPage(req, c.crawlCtx, c.resolved.MaxPageSizeBytes, accept)
+	if err != nil {
+		// A 4xx comes back with its body open; the caller still reads the status code.
+		if resp != nil {
+			fetch.DrainAndClose(resp)
+		}
+		return finalURL, resp, nil, err
+	}
+	finalURL = resp.Request.URL
+	if finalURL.String() != reqURLString {
+		taskLog.With("final_url", finalURL.String()).Info("URL redirected.")
+	}
+	taskLog.Debug(fmt.Sprintf("Read %d bytes from response body of %s", len(body), finalURL.String()))
+	return finalURL, resp, fetch.DecodeHTML(body, resp.Header.Get("Content-Type")), nil
 }
 
 // parseBody parses body through the shared page budget; release must be

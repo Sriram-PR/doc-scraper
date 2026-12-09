@@ -37,7 +37,7 @@ type Orchestrator struct {
 	log             *slog.Logger
 	siteKeys        []string
 	resume          bool
-	httpClient      fetch.HTTPFetcher
+	httpClient      fetch.PageFetcher
 	rateLimiter     *fetch.RateLimiter
 	globalSemaphore *semaphore.Weighted
 	results         []SiteResult

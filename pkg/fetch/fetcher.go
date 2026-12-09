@@ -86,7 +86,52 @@ func (f *Fetcher) retryAfterPause(req *http.Request, resp *http.Response, limit 
 }
 
 // FetchWithRetry performs the request with exponential backoff and jitter for 5xx and 429 responses.
-func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.Response, error) { //nolint:gocyclo // retry logic with multiple error paths
+func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.Response, error) {
+	resp, _, err := f.do(req, ctx, nil)
+	return resp, err
+}
+
+// errNotRetryable marks a FetchPage read error that a retry can't fix.
+var errNotRetryable = errors.New("not retryable")
+
+// noRetryError adds errNotRetryable to an error's chain without changing its text.
+type noRetryError struct{}
+
+func (noRetryError) Error() string        { return "" }
+func (noRetryError) Is(target error) bool { return target == errNotRetryable }
+
+// PageFetcher fetches HTML pages, reading the body inside the retry loop.
+type PageFetcher interface {
+	HTTPFetcher
+	FetchPage(req *http.Request, ctx context.Context, maxBytes int64, accept func(*http.Response) error) (*http.Response, []byte, error)
+}
+
+// FetchPage fetches req like FetchWithRetry and reads up to maxBytes of a 2xx
+// body inside the retry loop, so a connection dropped mid-body is retried.
+// accept, if set, checks each 2xx response before its body is read; its error
+// comes back at once with a nil response. The returned response's body is
+// closed; a non-2xx response comes back as FetchWithRetry returns it.
+func (f *Fetcher) FetchPage(req *http.Request, ctx context.Context, maxBytes int64, accept func(*http.Response) error) (*http.Response, []byte, error) {
+	return f.do(req, ctx, func(resp *http.Response) ([]byte, error) {
+		if accept != nil {
+			if err := accept(resp); err != nil {
+				return nil, fmt.Errorf("%w%w", err, noRetryError{})
+			}
+		}
+		u := resp.Request.URL.String()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("%w: reading body from '%s': %w", utils.ErrResponseBodyRead, u, err)
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, fmt.Errorf("%w: %w: '%s' (%d > %d bytes)%w", utils.ErrResponseBodyRead, utils.ErrPageTooLarge, u, len(body), maxBytes, noRetryError{})
+		}
+		return body, nil
+	})
+}
+
+// do runs the retry loop; with read set it reads a 2xx body inside the loop.
+func (f *Fetcher) do(req *http.Request, ctx context.Context, read func(*http.Response) ([]byte, error)) (*http.Response, []byte, error) { //nolint:gocyclo // retry logic with multiple error paths
 	var lastErr error
 	var currentResp *http.Response
 	var pause time.Duration
@@ -103,9 +148,9 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 		case <-ctx.Done():
 			reqLog.Warn(fmt.Sprintf("Context cancelled before attempt %d: %v", attempt, ctx.Err()))
 			if lastErr != nil {
-				return nil, fmt.Errorf("context cancelled (%v) during retry backoff after error: %w", ctx.Err(), lastErr) //nolint:errorlint // ctx.Err() is diagnostic info, lastErr is the wrapped error
+				return nil, nil, fmt.Errorf("context cancelled (%v) during retry backoff after error: %w", ctx.Err(), lastErr) //nolint:errorlint // ctx.Err() is diagnostic info, lastErr is the wrapped error
 			}
-			return nil, fmt.Errorf("context cancelled before first attempt: %w", ctx.Err())
+			return nil, nil, fmt.Errorf("context cancelled before first attempt: %w", ctx.Err())
 		default:
 		}
 
@@ -126,9 +171,9 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			case <-ctx.Done():
 				reqLog.Warn(fmt.Sprintf("Context cancelled during retry sleep: %v", ctx.Err()))
 				if lastErr != nil {
-					return nil, fmt.Errorf("context cancelled (%v) during retry delay after error: %w", ctx.Err(), lastErr) //nolint:errorlint // ctx.Err() is diagnostic info, lastErr is the wrapped error
+					return nil, nil, fmt.Errorf("context cancelled (%v) during retry delay after error: %w", ctx.Err(), lastErr) //nolint:errorlint // ctx.Err() is diagnostic info, lastErr is the wrapped error
 				}
-				return nil, fmt.Errorf("context cancelled during retry delay: %w", ctx.Err())
+				return nil, nil, fmt.Errorf("context cancelled during retry delay: %w", ctx.Err())
 			}
 		}
 
@@ -140,7 +185,7 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			if ctx.Err() != nil {
 				reqLog.Warn(fmt.Sprintf("Context cancelled/timed out during HTTP request execution: %v", lastErr))
 				DrainAndClose(currentResp)
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 
 			// A blocked address (SSRF guard) can never succeed; fail fast instead
@@ -148,7 +193,7 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			if errors.Is(lastErr, utils.ErrBlockedAddress) {
 				reqLog.Warn(fmt.Sprintf("Address blocked by SSRF guard, not retrying: %v", lastErr))
 				DrainAndClose(currentResp)
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 
 			// NXDOMAIN will not resolve on a retry either; temporary and
@@ -157,7 +202,7 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			if errors.As(lastErr, &dnsErr) && dnsErr.IsNotFound && !dnsErr.IsTemporary && !dnsErr.IsTimeout {
 				reqLog.Warn(fmt.Sprintf("Host does not resolve, not retrying: %v", lastErr))
 				DrainAndClose(currentResp)
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 
 			reqLog.Error(fmt.Sprintf("Network error: %v", lastErr), "attempt", attempt)
@@ -171,7 +216,20 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 		switch {
 		case statusCode >= 200 && statusCode < 300:
 			resLog.Debug("Successfully fetched")
-			return currentResp, nil
+			if read == nil {
+				return currentResp, nil, nil
+			}
+			body, readErr := read(currentResp)
+			DrainAndClose(currentResp)
+			switch {
+			case readErr == nil:
+				return currentResp, body, nil
+			case ctx.Err() != nil, errors.Is(readErr, errNotRetryable):
+				return nil, nil, readErr
+			}
+			resLog.Warn(fmt.Sprintf("Reading body failed, retrying: %v", readErr))
+			lastErr = readErr
+			continue
 
 		case statusCode >= 500:
 			if statusCode == http.StatusServiceUnavailable {
@@ -195,12 +253,12 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			// with its own context, and robots.txt deliberately reports a 404
 			// at info level.
 			resLog.Debug("Client error (4xx), not retrying")
-			return currentResp, fmt.Errorf("%w: status %d %s", utils.ErrClientHTTPError, statusCode, currentResp.Status)
+			return currentResp, nil, fmt.Errorf("%w: status %d %s", utils.ErrClientHTTPError, statusCode, currentResp.Status)
 
 		default:
 			// Non-2xx, non-retryable; caller must close body.
 			resLog.Debug(fmt.Sprintf("Non-retryable/unexpected status: %d", statusCode))
-			return currentResp, fmt.Errorf("%w: status %d %s", utils.ErrOtherHTTPError, statusCode, currentResp.Status)
+			return currentResp, nil, fmt.Errorf("%w: status %d %s", utils.ErrOtherHTTPError, statusCode, currentResp.Status)
 		}
 	}
 
@@ -209,12 +267,12 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 
 	if lastErr != nil {
 		if ctx.Err() != nil {
-			return nil, lastErr
+			return nil, nil, lastErr
 		}
-		return nil, fmt.Errorf("%w: %w", utils.ErrRetryFailed, lastErr)
+		return nil, nil, fmt.Errorf("%w: %w", utils.ErrRetryFailed, lastErr)
 	}
 
-	return nil, utils.ErrRetryFailed
+	return nil, nil, utils.ErrRetryFailed
 }
 
 // NonHTMLContentType returns "" for an HTML response, or else the content type
