@@ -104,3 +104,30 @@ func TestExtractPreview_PrependsTitleWhenH1OutsideSelector(t *testing.T) {
 	assert.Contains(t, p.Markdown, "## Install")
 	assert.Equal(t, len(p.Markdown), p.Chars)
 }
+
+func TestExtractPreview_RemovesPermalinksLikeTheCrawl(t *testing.T) {
+	html := `<html><body><article><h1>Install<a class="headerlink" href="#install">¶</a></h1>` +
+		`<h2 id="usage">Usage<a href="#usage">#</a></h2><p>Body text.</p></article></body></html>`
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	require.NoError(t, err)
+	u, _ := url.Parse("https://docs.example.com/install/")
+	p := ExtractPreview(doc, u, &config.SiteConfig{ContentSelector: "article"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.Empty(t, p.Err)
+	assert.NotContains(t, p.Markdown, "¶")
+	assert.NotContains(t, p.Markdown, "](#usage)")
+	assert.Contains(t, p.Markdown, "## Usage")
+}
+
+func TestExtractPreview_PageTextIgnoresScripts(t *testing.T) {
+	html := `<html><head><style>` + strings.Repeat("body{color:red}", 200) + `</style></head><body>` +
+		`<script>` + strings.Repeat("var x = 1;", 500) + `</script><noscript>Enable JS</noscript>` +
+		`<article><h1>Install</h1><p>` + strings.Repeat("Real prose. ", 20) + `</p></article><footer>Footer</footer></body></html>`
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	require.NoError(t, err)
+	u, _ := url.Parse("https://docs.example.com/install/")
+	p := ExtractPreview(doc, u, &config.SiteConfig{ContentSelector: "article"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.Empty(t, p.Err)
+	assert.Greater(t, p.PageTextRatio, 0.9, "inline scripts and styles aren't page text")
+	assert.Less(t, p.PageTextRatio, 1.0)
+	assert.Contains(t, doc.Find("script").Text(), "var x", "the page itself is left intact")
+}

@@ -75,11 +75,11 @@ Probes the site with a handful of polite requests (the page, robots.txt, llms.tx
 | `-site` | string | Site key to use instead of the derived one | |
 | `-selector` | string | Content CSS selector, skipping auto-detection | |
 | `-depth` | int | Override the proposed `max_depth` | |
-| `-yes` | bool | Write without prompting | `false` |
+| `-yes` | bool | Write without prompting; refused (exit `1`) when extraction failed on the preview page | `false` |
 | `-dry-run` | bool | Draft only, never write (exit code 2) | `false` |
 | `-json` | bool | Emit the draft as JSON on stdout (human text goes to stderr) | `false` |
 
-Exit codes: `0` written, `1` error, `2` drafted but not written. For agents and scripts: `add -dry-run -json <url>` inspects, then `add -yes <url>` commits; with no terminal attached the command fails fast instead of waiting on stdin. Sites whose robots.txt disallows crawling the given path are refused, and robots rules that restrict AI crawlers are surfaced as a warning.
+Exit codes: `0` written, `1` error, `2` drafted but not written. For agents and scripts: `add -dry-run -json <url>` inspects, then `add -yes <url>` commits; with no terminal attached the command fails fast instead of waiting on stdin. Sites whose robots.txt disallows crawling the given path are refused, and robots rules that restrict AI crawlers are surfaced as a warning. A URL with credentials in it (`https://user:password@...`) is refused before any request, since crawls can't log in. When another entry in the config already covers the same domain and path prefix, the draft warns that both would crawl the same pages.
 
 ## `search`
 

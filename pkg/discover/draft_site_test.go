@@ -128,3 +128,26 @@ func TestDraftSite_OverrideReplacesThatFieldsEvidence(t *testing.T) {
 	assert.Contains(t, res.Draft.Evidence, "max_depth: set by override")
 	assert.Contains(t, joined, "content_selector: vitepress detected", "other fields keep their evidence")
 }
+
+func TestDraftSite_RefusesCredentialsInTheURL(t *testing.T) {
+	srv, hits := siteServer(t, map[string]string{"/guide/intro": vpDoc}, nil)
+	u := strings.Replace(srv.URL, "://", "://user:s3cret@", 1)
+	d := testDiscoverer(srv)
+
+	_, err := d.DraftSite(context.Background(), DraftRequest{URL: u + "/guide/intro"})
+	require.ErrorContains(t, err, "credentials")
+	assert.NotContains(t, err.Error(), "s3cret", "the error must not echo the password")
+
+	_, err = d.DraftSite(context.Background(), DraftRequest{URL: srv.URL + "/guide/intro", PreviewURL: u + "/guide/intro"})
+	require.ErrorContains(t, err, "credentials")
+	assert.Equal(t, 1, hits("/guide/intro"), "only the credential-free seed is fetched")
+}
+
+func TestDraftSite_LowercasesTheStartURLHost(t *testing.T) {
+	srv, _ := siteServer(t, map[string]string{"/guide/intro": vpDoc}, nil)
+	upper := strings.Replace(srv.URL, "http://127.0.0.1", "HTTP://LOCALHOST", 1)
+	res, err := testDiscoverer(srv).DraftSite(context.Background(), DraftRequest{URL: upper + "/guide/intro"})
+	require.NoError(t, err)
+	require.Len(t, res.Draft.Site.StartURLs, 1)
+	assert.Equal(t, strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)+"/guide/intro", res.Draft.Site.StartURLs[0])
+}

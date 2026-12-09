@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -138,6 +139,12 @@ func TestDisallowPatterns_ExcludeNestedTrees(t *testing.T) {
 	assert.Empty(t, evidence)
 }
 
+func TestDisallowPatterns_SkipTreesOutsideThePrefix(t *testing.T) {
+	r := &Report{Scope: ScopeInfo{Prefix: "/en/v2/docs/", SiblingLocales: []string{"/fr/", "/de/"}, SiblingVersions: []string{"/en/v1/", "/en/v2/docs/v3/"}}}
+	got, _ := disallowPatterns(r)
+	assert.Equal(t, []string{`^/en/v2/docs/v3(?:/|$)`}, got, "the crawl never leaves the prefix, so trees outside it can't match")
+}
+
 const (
 	docsVersionPattern = `^/docs/v?\d+(?:\.\d+)*(?:\.x)?(?:/|$)`
 	rootLocalePattern  = `^/(?:ar|bn|cs|da|de|el|en|es|fa|fi|fr|he|hi|hu|id|it|ja|ko|nl|no|pl|pt|ro|ru|sk|sv|th|tr|uk|vi|zh)(?:[-_][a-zA-Z]{2,4})?(?:/|$)`
@@ -177,12 +184,6 @@ func TestDisallowPatterns_Generalize(t *testing.T) {
 			wantPatterns: []string{`^/docs/1\.0(?:/|$)`, `^/docs/1\.1(?:/|$)`},
 		},
 		{
-			name:         "a prefix the pattern matches keeps literals",
-			prefix:       "/en/5.1/",
-			versions:     []string{"/en/4.2/", "/en/5.0/"},
-			wantPatterns: []string{`^/en/4\.2(?:/|$)`, `^/en/5\.0(?:/|$)`},
-		},
-		{
 			name:         "a single tree stays literal",
 			prefix:       "/docs/",
 			versions:     []string{"/docs/15/"},
@@ -197,25 +198,25 @@ func TestDisallowPatterns_Generalize(t *testing.T) {
 			wantPatterns: []string{`^/docs/V1(?:/|$)`, `^/docs/V2(?:/|$)`},
 		},
 		{
-			name:     "each kind and parent is checked on its own",
-			prefix:   "/en/stable/",
-			versions: []string{"/en/1.0/", "/en/2.0/"},
-			locales:  []string{"/de/", "/fr/"},
-			sitemap:  []string{"/en/stable/a"},
-			// /en/stable/a is locale-shaped under /, so only the version group generalizes.
-			wantPatterns: []string{`^/en/v?\d+(?:\.\d+)*(?:\.x)?(?:/|$)`, `^/de(?:/|$)`, `^/fr(?:/|$)`},
-			wantEvidence: []string{"disallowed_path_patterns: 2 version trees under /en/ generalized; the pattern matches none of the 1 kept sitemap URLs"},
+			name:     "each kind is checked on its own",
+			prefix:   "/docs/",
+			versions: []string{"/docs/1.0/", "/docs/2.0/"},
+			locales:  []string{"/docs/de/", "/docs/fr/"},
+			sitemap:  []string{"/docs/en/a"},
+			// /docs/en/a is locale-shaped under /docs/, so only the version group generalizes.
+			wantPatterns: []string{docsVersionPattern, `^/docs/de(?:/|$)`, `^/docs/fr(?:/|$)`},
+			wantEvidence: []string{"disallowed_path_patterns: 2 version trees under /docs/ generalized; the pattern matches none of the 1 kept sitemap URLs"},
 		},
 		{
 			name:         "version and locale groups both generalize",
 			prefix:       "/docs/",
 			versions:     []string{"/docs/1.0/", "/docs/2.0/"},
-			locales:      []string{"/de/", "/fr/"},
+			locales:      []string{"/docs/de/", "/docs/fr/"},
 			sitemap:      []string{"/docs/intro"},
-			wantPatterns: []string{docsVersionPattern, rootLocalePattern},
+			wantPatterns: []string{docsVersionPattern, "^/docs/" + strings.TrimPrefix(rootLocalePattern, "^/")},
 			wantEvidence: []string{
 				"disallowed_path_patterns: 2 version trees under /docs/ generalized; the pattern matches none of the 1 kept sitemap URLs",
-				"disallowed_path_patterns: 2 locale trees under / generalized; the pattern matches none of the 1 kept sitemap URLs",
+				"disallowed_path_patterns: 2 locale trees under /docs/ generalized; the pattern matches none of the 1 kept sitemap URLs",
 			},
 		},
 	}
@@ -247,19 +248,19 @@ func TestDisallowPatterns_ExcludeTreeRoots(t *testing.T) {
 			name:         "generalized",
 			wantPatterns: 3,
 			versions:     []string{"/docs/next/", "/docs/2.x/", "/docs/3.0.1/"},
-			locales:      []string{"/de/", "/fr/"},
-			sitemap:      []string{"/docs/intro", "/docs/next-steps", "/docs/2.x", "/docs/2.x/intro", "/docs/3.0.1", "/de", "/fr/docs/intro"},
+			locales:      []string{"/docs/de/", "/docs/fr/"},
+			sitemap:      []string{"/docs/intro", "/docs/next-steps", "/docs/2.x", "/docs/2.x/intro", "/docs/3.0.1", "/docs/de", "/docs/fr/intro"},
 		},
 		{
 			name:         "literal",
 			wantPatterns: 3,
 			versions:     []string{"/docs/next/", "/docs/2.x/"},
-			locales:      []string{"/de/"},
-			sitemap:      []string{"/docs/intro", "/docs/next-steps", "/docs/2.x", "/de"},
+			locales:      []string{"/docs/de/"},
+			sitemap:      []string{"/docs/intro", "/docs/next-steps", "/docs/2.x", "/docs/de"},
 		},
 	}
-	excluded := []string{"/docs/next", "/docs/next/intro", "/docs/2.x", "/docs/2.x/intro", "/de", "/de/docs/intro"}
-	kept := []string{"/docs/intro", "/docs/next-steps", "/docs/2.xyz", "/deploy"}
+	excluded := []string{"/docs/next", "/docs/next/intro", "/docs/2.x", "/docs/2.x/intro", "/docs/de", "/docs/de/intro"}
+	kept := []string{"/docs/intro", "/docs/next-steps", "/docs/2.xyz", "/docs/deploy"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Report{

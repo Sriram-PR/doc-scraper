@@ -45,7 +45,8 @@ func ExtractPreview(doc *goquery.Document, pageURL *url.URL, site *config.SiteCo
 	p.Headings = selection.Find("h1, h2, h3, h4").Length()
 	p.NavLeak = hasNavResidue(selection)
 
-	pageText := textLen(doc.Find("body"))
+	pageText := textLen(withoutScripts(doc.Find("body")))
+	cp.CleanupHTML(selection)
 	markdown, err := process.ToMarkdown(selection)
 	if err != nil {
 		p.Err = err.Error()
@@ -55,7 +56,7 @@ func ExtractPreview(doc *goquery.Document, pageURL *url.URL, site *config.SiteCo
 	p.Markdown = markdown
 	p.Chars = len(markdown)
 	if pageText > 0 {
-		p.PageTextRatio = float64(textLen(selection)) / float64(pageText)
+		p.PageTextRatio = float64(textLen(withoutScripts(selection))) / float64(pageText)
 	}
 	return p
 }
@@ -74,6 +75,14 @@ func hasNavResidue(sel *goquery.Selection) bool {
 		return !found
 	})
 	return found
+}
+
+// withoutScripts is a copy of sel without script, style and similar elements,
+// whose text isn't page text.
+func withoutScripts(sel *goquery.Selection) *goquery.Selection {
+	c := sel.Clone()
+	c.Find("script, style, noscript, template").Remove()
+	return c
 }
 
 func textLen(s interface{ Text() string }) int {

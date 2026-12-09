@@ -262,7 +262,7 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 		taskLog.Warn(fmt.Sprintf("Non-fatal error during internal link rewriting: %v", linkRewriteErr))
 	}
 
-	cp.cleanupHTML(mainContent)
+	cp.CleanupHTML(mainContent)
 
 	markdownContent, convErr := ToMarkdown(mainContent)
 	if convErr != nil {
@@ -477,9 +477,9 @@ func (cp *ContentProcessor) extractReadable(doc *goquery.Document, pageURL *url.
 	return cp.readabilityExtractor.Extract(clean, pageURL)
 }
 
-// cleanupHTML removes framework-specific noise before markdown conversion
+// CleanupHTML removes framework-specific noise before markdown conversion
 // (Sphinx headerlinks, RTD edit links, generic permalink anchors).
-func (cp *ContentProcessor) cleanupHTML(content *goquery.Selection) {
+func (cp *ContentProcessor) CleanupHTML(content *goquery.Selection) {
 	content.Find("a.headerlink").Remove()
 	content.Find("a.edit-on-github").Remove()
 	content.Find("a.permalink").Remove()

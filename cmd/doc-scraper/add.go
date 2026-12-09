@@ -10,7 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/config"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/discover"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/fetch"
+	"github.com/Sriram-PR/doc-scraper/v2/pkg/parse"
 )
 
 const (
@@ -129,6 +132,7 @@ func doAdd(opts addOptions, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Error: site key %q already exists in %s; pick another with -site\n", draft.SiteKey, opts.configPath)
 		return addExitError
 	}
+	draft.Warnings = append(draft.Warnings, sameScopeWarnings(cfg, &draft.Site)...)
 
 	entryYAML, err := config.RenderSiteEntry(draft.SiteKey, &draft.Site)
 	if err != nil {
@@ -140,8 +144,30 @@ func doAdd(opts addOptions, stdin io.Reader, stdout, stderr io.Writer) int {
 		return finishAddJSON(opts, draft, preview, stdin, stdout, stderr)
 	}
 	printAddDraft(stdout, draft, preview, entryYAML)
-	return finishAdd(opts, draft, stdin, stdout, stderr)
+	return finishAdd(opts, draft, preview, stdin, stdout, stderr)
 }
+
+// sameScopeWarnings names existing entries that would crawl the same pages.
+func sameScopeWarnings(cfg *config.AppConfig, site *config.SiteConfig) []string {
+	var warnings []string
+	for _, key := range slices.Sorted(maps.Keys(cfg.Sites)) {
+		other := cfg.Sites[key]
+		if other == nil || !parse.SameHost(other.AllowedDomain, site.AllowedDomain) || scopePrefix(other) != scopePrefix(site) {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("site %q already covers %s%s; both entries would crawl the same pages", key, site.AllowedDomain, scopePrefix(site)))
+	}
+	return warnings
+}
+
+func scopePrefix(site *config.SiteConfig) string {
+	if site.AllowedPathPrefix == "" {
+		return "/"
+	}
+	return site.AllowedPathPrefix
+}
+
+const failedPreviewError = "Error: extraction failed on the preview page, so the entry was not written; retry with -selector <css>, or add the entry by hand"
 
 // loadConfigForAdd tolerates a missing config file: add creates it on write,
 // and until then defaults are enough to build an HTTP client.
@@ -196,11 +222,14 @@ func printAddDraft(stdout io.Writer, draft *discover.Draft, preview discover.Pre
 	}
 }
 
-func finishAdd(opts addOptions, draft *discover.Draft, stdin io.Reader, stdout, stderr io.Writer) int {
+func finishAdd(opts addOptions, draft *discover.Draft, preview discover.Preview, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch {
 	case opts.dryRun:
 		fmt.Fprintln(stdout, "\nDry run: nothing written.")
 		return addExitDrafted
+	case opts.yes && preview.Err != "":
+		fmt.Fprintln(stderr, failedPreviewError)
+		return addExitError
 	case opts.yes:
 	case !opts.isTTY:
 		fmt.Fprintln(stderr, "Error: no terminal for confirmation; re-run with -yes to write or -dry-run to only draft")
@@ -277,6 +306,9 @@ func finishAddJSON(opts addOptions, draft *discover.Draft, preview discover.Prev
 
 	exit := addExitDrafted
 	switch {
+	case opts.yes && !opts.dryRun && preview.Err != "":
+		fmt.Fprintln(stderr, failedPreviewError)
+		exit = addExitError
 	case opts.yes && !opts.dryRun:
 		if err := config.InsertSite(opts.configPath, draft.SiteKey, &draft.Site); err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n", err)

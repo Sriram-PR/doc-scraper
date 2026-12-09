@@ -147,10 +147,12 @@ func disallowPatterns(r *Report) (patterns, evidence []string) {
 	return patterns, evidence
 }
 
+// excludedTrees keeps the trees strictly inside prefix; the crawl never
+// leaves the prefix, so a pattern for any other tree could never match.
 func excludedTrees(trees []string, prefix string) []string {
 	var out []string
 	for _, tree := range trees {
-		if !strings.HasPrefix(prefix, tree) {
+		if strings.HasPrefix(tree, prefix) && tree != prefix {
 			out = append(out, tree)
 		}
 	}

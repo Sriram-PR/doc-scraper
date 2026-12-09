@@ -140,5 +140,10 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 		}
 		return nil, fmt.Errorf("invalid URL %q: need an absolute http(s) URL", raw)
 	}
+	// Not echoed: the URL holds a password.
+	if u.User != nil {
+		return nil, errors.New("credentials in the URL aren't supported; remove the user:password@ part")
+	}
+	u.Host = strings.ToLower(u.Host)
 	return u, nil
 }

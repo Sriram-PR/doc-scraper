@@ -298,3 +298,54 @@ func TestDoAdd_JSONPreviewURL(t *testing.T) {
 		})
 	}
 }
+
+func TestDoAdd_YesRefusesAFailedPreview(t *testing.T) {
+	for _, jsonOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%v", jsonOut), func(t *testing.T) {
+			srv := addFixtureServer(t)
+			cfgPath := addFixtureConfig(t)
+			var stdout, stderr bytes.Buffer
+
+			code := doAdd(addOptions{
+				configPath: cfgPath, rawURL: srv.URL + "/guide/", yes: true, selector: "#nope", jsonOut: jsonOut,
+			}, strings.NewReader(""), &stdout, &stderr)
+
+			assert.Equal(t, addExitError, code)
+			assert.Contains(t, stderr.String(), "extraction failed")
+			assert.Contains(t, stderr.String(), "-selector")
+			cfg, err := loadConfig(cfgPath)
+			require.NoError(t, err)
+			assert.Len(t, cfg.Sites, 1, "nothing written")
+			if jsonOut {
+				var result addJSONResult
+				require.NoError(t, json.Unmarshal(stdout.Bytes(), &result), "stdout stays pure JSON")
+				assert.False(t, result.Written)
+				assert.NotEmpty(t, result.Preview.Err)
+			}
+		})
+	}
+}
+
+func TestDoAdd_WarnsWhenAnotherEntryCoversTheSameScope(t *testing.T) {
+	srv := addFixtureServer(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	host := strings.TrimPrefix(srv.URL, "http://")
+	host = host[:strings.LastIndex(host, ":")]
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`http_client_settings:
+  allow_private_networks: true
+sites:
+  one:
+    start_urls: ["`+srv.URL+`/guide/"]
+    allowed_domain: "`+host+`"
+    allowed_path_prefix: "/guide/"
+    content_selector: ".vp-doc"
+`), 0o644))
+	var stdout, stderr bytes.Buffer
+
+	code := doAdd(addOptions{
+		configPath: cfgPath, rawURL: srv.URL + "/guide/", dryRun: true, siteKey: "two",
+	}, strings.NewReader(""), &stdout, &stderr)
+
+	assert.Equal(t, addExitDrafted, code, stderr.String())
+	assert.Contains(t, stdout.String(), `WARN: site "one" already covers `+host+`/guide/`)
+}

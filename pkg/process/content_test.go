@@ -330,14 +330,14 @@ func TestGetOutputPathForURL_PathTraversal(t *testing.T) {
 	}
 }
 
-// cleanedHeading runs cleanupHTML over a fragment and returns the heading HTML.
+// cleanedHeading runs CleanupHTML over a fragment and returns the heading HTML.
 func cleanedHeading(t *testing.T, fragment string) string {
 	t.Helper()
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader("<body>" + fragment + "</body>"))
 	require.NoError(t, err, "parse")
 	cp := testContentProcessor()
 	body := doc.Find("body")
-	cp.cleanupHTML(body)
+	cp.CleanupHTML(body)
 	html, err := body.Html()
 	require.NoError(t, err, "render")
 	return strings.TrimSpace(html)
