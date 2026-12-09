@@ -93,7 +93,8 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 		currentResp, lastErr = f.client.Do(reqWithCtx)
 
 		if lastErr != nil {
-			if errors.Is(lastErr, context.Canceled) || errors.Is(lastErr, context.DeadlineExceeded) {
+			// A request's own timeout is retried; only the caller giving up stops here.
+			if ctx.Err() != nil {
 				reqLog.Warn(fmt.Sprintf("Context cancelled/timed out during HTTP request execution: %v", lastErr))
 				DrainAndClose(currentResp)
 				return nil, lastErr
@@ -160,7 +161,7 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 	DrainAndClose(currentResp)
 
 	if lastErr != nil {
-		if errors.Is(lastErr, context.Canceled) || errors.Is(lastErr, context.DeadlineExceeded) {
+		if ctx.Err() != nil {
 			return nil, lastErr
 		}
 		return nil, fmt.Errorf("%w: %w", utils.ErrRetryFailed, lastErr)

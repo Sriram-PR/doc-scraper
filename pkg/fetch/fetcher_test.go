@@ -437,3 +437,56 @@ func TestFetchWithRetry_DiscardsAtMostALittleOfAnErrorBody(t *testing.T) {
 		assert.True(t, b.closed, "attempt %d body not closed", i)
 	}
 }
+
+func TestFetchWithRetry_RetriesARequestTimeout(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	fetcher := NewFetcher(&http.Client{Timeout: 200 * time.Millisecond}, testConfig(2), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	resp, err := fetcher.FetchWithRetry(req, context.Background())
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, int32(2), attempts.Load())
+}
+
+func TestFetchWithRetry_TimeoutsThatNeverEndFailAsRetryFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	fetcher := NewFetcher(&http.Client{Timeout: 100 * time.Millisecond}, testConfig(1), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	_, err := fetcher.FetchWithRetry(req, context.Background())
+	require.ErrorIs(t, err, utils.ErrRetryFailed)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestFetchWithRetry_CallerDeadlineStopsAtOnce(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	fetcher := NewFetcher(testClient(), testConfig(3), testLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	_, err := fetcher.FetchWithRetry(req, ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, utils.ErrRetryFailed)
+	assert.Equal(t, int32(1), attempts.Load())
+}
