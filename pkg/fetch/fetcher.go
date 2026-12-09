@@ -23,7 +23,7 @@ type HTTPFetcher interface {
 	FetchWithRetry(req *http.Request, ctx context.Context) (*http.Response, error)
 }
 
-// Fetcher makes HTTP requests with exponential-backoff retry logic.
+// Fetcher makes HTTP requests with exponential-backoff retries that honor Retry-After.
 type Fetcher struct {
 	client *http.Client
 	cfg    *config.AppConfig
@@ -47,7 +47,7 @@ func NewFetcher(client *http.Client, cfg *config.AppConfig, log *slog.Logger) *F
 
 // NewStack builds the fetcher and per-host rate limiter every crawl entry point
 // needs, so the CLI, the orchestrator, and the MCP server cannot drift apart in
-// how they configure the HTTP layer.
+// how they configure the HTTP layer. The fetcher pauses hosts in that limiter.
 func NewStack(cfg *config.AppConfig, log *slog.Logger) (*Fetcher, *RateLimiter) {
 	rl := NewRateLimiter(cfg.DefaultDelayPerHost, log)
 	return NewFetcher(NewClient(cfg.HTTPClientSettings, log), cfg, log).WithRateLimiter(rl), rl
@@ -85,7 +85,8 @@ func (f *Fetcher) retryAfterPause(req *http.Request, resp *http.Response, limit 
 	return wait
 }
 
-// FetchWithRetry performs the request with exponential backoff and jitter for 5xx and 429 responses.
+// FetchWithRetry performs the request, retrying network errors, timeouts, 5xx
+// and 429 with exponential backoff, or longer when Retry-After asks.
 func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.Response, error) {
 	resp, _, err := f.do(req, ctx, nil)
 	return resp, err

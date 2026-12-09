@@ -1338,8 +1338,8 @@ func (c *Crawler) acquireResources(host string, taskLog *slog.Logger) (cleanupFu
 	acquiredGlobalSem = true
 	taskLog.Debug("Acquired global semaphore.")
 
-	// Rate-limit only after acquiring the semaphores, so the delay does not hold slots while waiting.
-	// Always called: it also waits out a host's Retry-After pause.
+	// Rate-limit only after acquiring the semaphores, so the delay does not hold
+	// slots while waiting. Called even with no delay, to wait out a Retry-After pause.
 	c.rateLimiter.ApplyDelay(c.crawlCtx, host, c.resolved.DelayPerHost)
 
 	taskLog.Debug("Resource acquisition successful.")

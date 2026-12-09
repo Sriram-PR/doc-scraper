@@ -76,7 +76,7 @@ sites:
 | Option | Type | Description | Default |
 |--------|------|-------------|---------|
 | `default_user_agent` | String | User-Agent header for requests, including robots.txt and sitemaps | `github.com/Sriram-PR/doc-scraper/<version>` |
-| `default_delay_per_host` | Duration | Time to wait between requests to the same host | `0s` (no delay) |
+| `default_delay_per_host` | Duration | Time to wait between requests to the same host. A host that answers 429 or 503 with `Retry-After` is paused regardless (see `max_retry_delay`) | `0s` (no delay) |
 | `num_workers` | Integer | Number of concurrent crawl workers | `4` |
 | `num_image_workers` | Integer | Number of concurrent image download workers | same as `num_workers` |
 | `max_requests` | Integer | Maximum concurrent requests (global) | `10` |
