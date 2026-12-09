@@ -2,6 +2,7 @@ package process
 
 import (
 	"fmt"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strings"
@@ -190,4 +191,28 @@ func BenchmarkMarkdownRefs(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestAbsoluteRefs(t *testing.T) {
+	page, _ := url.Parse("https://e.com/docs/guide/page.html")
+	local := map[string]string{
+		"../a b(1).md":     "https://e.com/docs/a%20b%281%29.html",
+		"two.md":           "https://e.com/docs/guide/two.html",
+		"../images/ok.png": "https://e.com/img/ok.png",
+	}
+	md := `[a](../a%20b%281%29.md#Sec%202) [t](two.md "Title") [l](#local) [x](https://x.org/y) ` +
+		`[m](mailto:a@e.com) [u](unmapped.md) [b](http://%5B::1) ![i](../images/ok.png) ![r](https://e.com/_astro/a.png)`
+
+	links, images := AbsoluteRefs(md, page, local)
+
+	assert.Equal(t, []string{
+		"https://e.com/docs/a%20b%281%29.html#Sec%202",
+		"https://e.com/docs/guide/two.html",
+		"https://e.com/docs/guide/page.html#local",
+		"https://x.org/y",
+		"mailto:a@e.com",
+		"https://e.com/docs/guide/unmapped.md",
+		"http://%5B::1",
+	}, links)
+	assert.Equal(t, []string{"https://e.com/img/ok.png", "https://e.com/_astro/a.png"}, images)
 }

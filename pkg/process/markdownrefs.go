@@ -1,6 +1,7 @@
 package process
 
 import (
+	"net/url"
 	"strings"
 )
 
@@ -30,6 +31,39 @@ func ExtractLinksAndImages(markdown string) (links, images []string) {
 		pos = next
 	}
 	return links, images
+}
+
+// AbsoluteRefs is ExtractLinksAndImages with every target as an absolute URL:
+// local maps the rewritten .md and image paths back to their source URLs, and
+// any other target resolves against page. Unparseable targets are kept as is.
+func AbsoluteRefs(markdown string, page *url.URL, local map[string]string) (links, images []string) {
+	links, images = ExtractLinksAndImages(markdown)
+	for i, t := range links {
+		links[i] = absoluteRef(t, page, local)
+	}
+	for i, t := range images {
+		images[i] = absoluteRef(t, page, local)
+	}
+	return links, images
+}
+
+func absoluteRef(target string, page *url.URL, local map[string]string) string {
+	// The converter percent-encodes targets, so a space can only start a title.
+	target, _, _ = strings.Cut(target, " ")
+	p, frag, hasFrag := strings.Cut(target, "#")
+	if decoded, err := url.PathUnescape(p); err == nil && p != "" {
+		if abs, ok := local[decoded]; ok {
+			if hasFrag {
+				return abs + "#" + frag
+			}
+			return abs
+		}
+	}
+	u, err := page.Parse(target)
+	if err != nil {
+		return target
+	}
+	return u.String()
 }
 
 // nextBracketRef finds the leftmost match of open + `[^\]]*\]\([^)]+\)` at or

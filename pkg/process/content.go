@@ -156,6 +156,16 @@ func (cp *ContentProcessor) SelectMainContent(
 	return mainContent, pageTitle, nil
 }
 
+// SavedPage is what ProcessAndSaveContent wrote. Links and Images are the
+// page's Markdown link and image targets as absolute URLs.
+type SavedPage struct {
+	Path       string
+	Markdown   []byte
+	ImageCount int
+	Links      []string
+	Images     []string
+}
+
 // ProcessAndSaveContent processes images and internal links on the already-selected
 // main content, converts it to Markdown, prepends YAML frontmatter, and writes the
 // file to a path derived from finalURL and siteOutputDir.
@@ -168,17 +178,19 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 	currentDepth int,
 	taskLog *slog.Logger,
 	ctx context.Context,
-) (savedFilePath string, markdownBytes []byte, imageCount int, err error) {
+) (page SavedPage, err error) {
 	taskLog = taskLog.With("page_title", pageTitle)
 
 	currentPageFullOutputPath, pageInScope := cp.OutputPathForURL(finalURL, siteCfg, siteOutputDir)
 	if !pageInScope {
 		err = fmt.Errorf("%w: output path calculation failed unexpectedly for in-scope URL '%s'", utils.ErrScopeViolation, finalURL.String())
 		taskLog.Error(err.Error())
-		return "", nil, 0, err
+		return SavedPage{}, err
 	}
 
 	currentPageOutputDir := filepath.Dir(currentPageFullOutputPath)
+	// localRefs maps each rewritten link and image path back to its source URL.
+	localRefs := map[string]string{}
 
 	imageMap, _ := cp.imgProcessor.ProcessImages(mainContent, finalURL, siteCfg, siteOutputDir, taskLog, ctx)
 
@@ -216,6 +228,7 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 
 				finalImageSrc := filepath.ToSlash(relativeImagePath)
 				element.SetAttr("src", finalImageSrc)
+				localRefs[finalImageSrc] = absImgURL.String()
 				if imgData.Caption != "" {
 					element.SetAttr("alt", imgData.Caption)
 				} else {
@@ -233,6 +246,9 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 			taskLog.Debug(fmt.Sprintf("Removing image tag due to fatal error: src='%s' (Status: %s)", originalSrc, status))
 		case "skipped-config", "skipped-empty-src", "skipped-data-uri", "skipped-scheme", "skipped-domain", "skipped-robots":
 			imgSkippedCount++
+			if absImgURL, err := finalURL.Parse(originalSrc); srcExists && err == nil && (absImgURL.Scheme == "http" || absImgURL.Scheme == "https") {
+				element.SetAttr("src", absImgURL.String())
+			}
 			taskLog.Debug(fmt.Sprintf("Leaving skipped image tag: src='%s' (Status: %s)", originalSrc, status))
 		default:
 			imgSkippedCount++
@@ -241,7 +257,7 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 	})
 	taskLog.Debug(fmt.Sprintf("Image handling complete: Rewrote %d, Removed %d, Left Skipped %d.", imgRewriteCount, imgRemoveCount, imgSkippedCount))
 
-	_, linkRewriteErr := cp.rewriteInternalLinks(mainContent, finalURL, currentPageFullOutputPath, siteCfg, siteOutputDir, taskLog)
+	_, linkRewriteErr := cp.rewriteInternalLinks(mainContent, finalURL, currentPageFullOutputPath, siteCfg, siteOutputDir, localRefs, taskLog)
 	if linkRewriteErr != nil {
 		taskLog.Warn(fmt.Sprintf("Non-fatal error during internal link rewriting: %v", linkRewriteErr))
 	}
@@ -252,7 +268,7 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 	if convErr != nil {
 		err = fmt.Errorf("%w: %w", utils.ErrParsing, convErr)
 		taskLog.Error(err.Error())
-		return "", nil, 0, err
+		return SavedPage{}, err
 	}
 	markdownContent = EnsureTitleHeading(markdownContent, pageTitle)
 
@@ -260,7 +276,7 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 	if mkdirErr := os.MkdirAll(outputDirForFile, 0755); mkdirErr != nil {
 		err = fmt.Errorf("%w: creating output directory '%s': %w", utils.ErrFilesystem, outputDirForFile, mkdirErr)
 		taskLog.Error(err.Error())
-		return "", nil, 0, err
+		return SavedPage{}, err
 	}
 
 	fileContent := buildPageFrontmatter(pageTitle, finalURL.String(), markdownContent, currentDepth) + markdownContent
@@ -268,12 +284,19 @@ func (cp *ContentProcessor) ProcessAndSaveContent(
 	if writeErr != nil {
 		err = fmt.Errorf("%w: saving markdown '%s': %w", utils.ErrFilesystem, currentPageFullOutputPath, writeErr)
 		taskLog.Error(err.Error())
-		return "", nil, 0, err
+		return SavedPage{}, err
 	}
 
 	taskLog.Info(fmt.Sprintf("Saved Markdown (%d bytes): %s", len(fileContent), currentPageFullOutputPath))
 	taskLog.Debug("Content extraction, processing, and saving complete.")
-	return currentPageFullOutputPath, []byte(markdownContent), imgRewriteCount, nil
+	links, images := AbsoluteRefs(markdownContent, finalURL, localRefs)
+	return SavedPage{
+		Path:       currentPageFullOutputPath,
+		Markdown:   []byte(markdownContent),
+		ImageCount: imgRewriteCount,
+		Links:      links,
+		Images:     images,
+	}, nil
 }
 
 // OutputPathForURL maps a crawled URL to its Markdown file under siteOutputDir,
@@ -502,6 +525,7 @@ func (cp *ContentProcessor) rewriteInternalLinks(
 	currentPageFullOutputPath string,
 	siteCfg *config.SiteConfig,
 	siteOutputDir string,
+	localRefs map[string]string,
 	taskLog *slog.Logger,
 ) (rewriteCount int, err error) {
 	taskLog.Debug("Rewriting internal links...")
@@ -518,11 +542,12 @@ func (cp *ContentProcessor) rewriteInternalLinks(
 		if strings.HasPrefix(href, "#") {
 			return
 		}
-		// Skip scheme-based URIs; a scheme only appears before the first slash, so
+		// Skip non-HTTP URIs; a scheme only appears before the first slash, so
 		// colons in paths like /foo:bar are safe.
 		if colonIdx := strings.Index(href, ":"); colonIdx >= 0 {
 			slashIdx := strings.Index(href, "/")
-			if slashIdx < 0 || colonIdx < slashIdx {
+			scheme := strings.ToLower(href[:colonIdx])
+			if (slashIdx < 0 || colonIdx < slashIdx) && scheme != "http" && scheme != "https" {
 				return
 			}
 		}
@@ -536,7 +561,8 @@ func (cp *ContentProcessor) rewriteInternalLinks(
 			return
 		}
 
-		if nonPageExtensions[strings.ToLower(path.Ext(linkURL.Path))] {
+		// The saved page is the query-less one, so it can't show what a query selects.
+		if nonPageExtensions[strings.ToLower(path.Ext(linkURL.Path))] || linkURL.RawQuery != "" {
 			element.SetAttr("href", linkURL.String())
 			return
 		}
@@ -558,6 +584,11 @@ func (cp *ContentProcessor) rewriteInternalLinks(
 		}
 
 		relativePath = filepath.ToSlash(relativePath)
+		if _, seen := localRefs[relativePath]; !seen {
+			target := *linkURL
+			target.Fragment, target.RawFragment = "", ""
+			localRefs[relativePath] = target.String()
+		}
 		if linkURL.Fragment != "" {
 			relativePath += "#" + linkURL.Fragment
 		}

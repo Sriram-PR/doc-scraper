@@ -586,12 +586,12 @@ func processPage(t *testing.T, fetcher *stubFetcher, pageURL, html string) (stri
 	u, err := url.Parse(pageURL)
 	require.NoError(t, err)
 
-	saved, md, _, err := cp.ProcessAndSaveContent(doc.Find("body"), "Page", u, siteCfg, outDir, 0, silentLog(), context.Background())
+	page, err := cp.ProcessAndSaveContent(doc.Find("body"), "Page", u, siteCfg, outDir, 0, silentLog(), context.Background())
 	require.NoError(t, err)
-	onDisk, err := os.ReadFile(saved)
+	onDisk, err := os.ReadFile(page.Path)
 	require.NoError(t, err)
-	assert.Contains(t, string(onDisk), string(md), "saved file should contain the returned markdown")
-	return string(md), outDir
+	assert.Contains(t, string(onDisk), string(page.Markdown), "saved file should contain the returned markdown")
+	return string(page.Markdown), outDir
 }
 
 func TestProcessAndSaveContent_RewritesImages(t *testing.T) {
@@ -848,6 +848,87 @@ func TestGetOutputPathForURL_AvoidsFilesInTheSiteRoot(t *testing.T) {
 	assert.NotEqual(t, filepath.Join("/output/site", "notes.md"), got, "a page must not overwrite the site's JSONL")
 }
 
+func TestProcessAndSaveContent_RewritesAbsoluteInScopeLinks(t *testing.T) {
+	md, _ := processPage(t, &stubFetcher{}, "https://e.com/docs/guide/page.html", `<body>
+		<a href="https://e.com/docs/two.html#sec">Abs</a>
+		<a href="http://E.com/docs/guide/three.html">OtherScheme</a>
+		<a href="HTTPS://e.com/docs/four/">UpperScheme</a>
+		<a href="https://e.com/blog/x.html">AbsOutOfScope</a>
+	</body>`)
+
+	assert.Contains(t, md, "[Abs](../two.md#sec)")
+	assert.Contains(t, md, "[OtherScheme](three.md)", "the other scheme of the same host is the same page")
+	assert.Contains(t, md, "[UpperScheme](../four/index.md)")
+	assert.Contains(t, md, "[AbsOutOfScope](https://e.com/blog/x.html)")
+}
+
+func TestProcessAndSaveContent_LeavesLinksWithAQueryAbsolute(t *testing.T) {
+	md, _ := processPage(t, &stubFetcher{}, "https://e.com/docs/guide/page.html", `<body>
+		<a href="?q=search+su">Search</a>
+		<a href="other.html?tab=2#x">Tab</a>
+		<a href="other.html?">EmptyQuery</a>
+	</body>`)
+
+	assert.Contains(t, md, "[Search](https://e.com/docs/guide/page.html?q=search%20su)", "the saved page doesn't show what the query selects (the converter writes + as %20)")
+	assert.Contains(t, md, "[Tab](https://e.com/docs/guide/other.html?tab=2#x)")
+	assert.Contains(t, md, "[EmptyQuery](other.md)")
+}
+
+func TestProcessAndSaveContent_MakesSkippedImageSourcesAbsolute(t *testing.T) {
+	outDir := t.TempDir()
+	siteCfg := &config.SiteConfig{AllowedDomain: "e.com", AllowedPathPrefix: "/docs/"}
+	ip := newTestImageProcessor(t, newFakeImageStore(), &stubFetcher{}, &config.ResolvedSiteConfig{SkipImages: true}, siteCfg)
+	cp := NewContentProcessor(ip, &config.AppConfig{}, silentLog())
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(`<body>
+		<img src="/_astro/a.png" alt="Root">
+		<img src="b.png" alt="Rel">
+		<img src="data:image/png;base64,AAAA" alt="Inline">
+	</body>`))
+	require.NoError(t, err)
+	u, _ := url.Parse("https://e.com/docs/guide/page.html")
+
+	page, err := cp.ProcessAndSaveContent(doc.Find("body"), "Page", u, siteCfg, outDir, 0, silentLog(), context.Background())
+	require.NoError(t, err)
+	md := string(page.Markdown)
+
+	assert.Contains(t, md, "![Root](https://e.com/_astro/a.png)")
+	assert.Contains(t, md, "![Rel](https://e.com/docs/guide/b.png)")
+	assert.Contains(t, md, "data:image/png;base64,AAAA")
+}
+
+func TestProcessAndSaveContent_ReportsAbsoluteLinksAndImages(t *testing.T) {
+	fetcher := &stubFetcher{responses: map[string]*http.Response{
+		"https://e.com/img/ok.png": imageResponse("PNG", "image/png", ""),
+	}}
+	outDir := t.TempDir()
+	ip := newImageProcessorWithWorkers(t, newFakeImageStore(), fetcher, 2)
+	cp := NewContentProcessor(ip, &config.AppConfig{}, silentLog())
+	siteCfg := &config.SiteConfig{AllowedDomain: "e.com", AllowedPathPrefix: "/docs/"}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(`<body>
+		<a href="/docs/a b(1).html#Sec 2">Spaced</a>
+		<a href="https://e.com/docs/two.html" title="Two">Titled</a>
+		<a href="#local">Local</a>
+		<a href="https://elsewhere.org/x">External</a>
+		<a href="mailto:a@e.com">Mail</a>
+		<img src="/img/ok.png" alt="Ok">
+		<img src="ftp://e.com/x.png" alt="Ftp">
+	</body>`))
+	require.NoError(t, err)
+	u, _ := url.Parse("https://e.com/docs/guide/page.html")
+
+	page, err := cp.ProcessAndSaveContent(doc.Find("body"), "Page", u, siteCfg, outDir, 0, silentLog(), context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"https://e.com/docs/a%20b%281%29.html#Sec%202",
+		"https://e.com/docs/two.html",
+		"https://e.com/docs/guide/page.html#local",
+		"https://elsewhere.org/x",
+		"mailto:a@e.com",
+	}, page.Links)
+	assert.Equal(t, []string{"https://e.com/img/ok.png", "ftp://e.com/x.png"}, page.Images)
+}
+
 func TestProcessAndSaveContent_LeavesLinksToFilesAbsolute(t *testing.T) {
 	md, _ := processPage(t, &stubFetcher{}, "https://e.com/docs/guide/page.html", `<body>
 		<a href="/docs/files/guide.pdf">PDF</a>
@@ -881,7 +962,8 @@ func selectAndProcessPage(t *testing.T, selector, rawHTML string) (pageTitle, md
 	mainContent, title, err := cp.SelectMainContent(doc, u, siteCfg, silentLog())
 	require.NoError(t, err)
 
-	saved, mdBytes, _, err := cp.ProcessAndSaveContent(mainContent, title, u, siteCfg, outDir, 0, silentLog(), context.Background())
+	page, err := cp.ProcessAndSaveContent(mainContent, title, u, siteCfg, outDir, 0, silentLog(), context.Background())
+	saved, mdBytes := page.Path, page.Markdown
 	require.NoError(t, err)
 
 	diskBytes, err := os.ReadFile(saved)
@@ -959,7 +1041,8 @@ func TestProcessAndSaveContent_ReadabilityRemovedH1PrependsTitle(t *testing.T) {
 	require.Zero(t, mainContent.Find("h1").Length(), "fixture should reach ProcessAndSaveContent without an H1 from readability")
 	assert.Equal(t, "Readability Guide", title)
 
-	saved, mdBytes, _, err := cp.ProcessAndSaveContent(mainContent, title, u, siteCfg, outDir, 0, silentLog(), context.Background())
+	page, err := cp.ProcessAndSaveContent(mainContent, title, u, siteCfg, outDir, 0, silentLog(), context.Background())
+	saved, mdBytes := page.Path, page.Markdown
 	require.NoError(t, err)
 	md := string(mdBytes)
 	assert.True(t, strings.HasPrefix(md, "# Readability Guide\n\n"), "readability body without H1 should get prepended title, got:\n%s", md)

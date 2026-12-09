@@ -49,8 +49,8 @@ Each generated Markdown file begins with a YAML frontmatter block carrying page 
 - Clean content converted from HTML to GitHub-Flavored Markdown. A table stays a table when each cell fits on one row (a table of a single cell is layout and becomes just its content); line breaks and paragraphs inside a cell become `<br>`. A table that can't (for example, a cell holds a list, a multi-line code block, a nested table, or more than four lines) becomes one paragraph per cell, each labeled with its column header (`**Name:** value`), or with its row header when every row is a header cell and a value. A header row that is one cell spanning every column is a title: it is written once, as `**Title**`, instead of labeling every cell. Line-numbered code that a highlighter laid out as a table (Pygments and MkDocs Material, Hugo, Jekyll) becomes one code block without the numbers
 - A prepended `# <title>` heading when the converted body has no H1 heading and the page has a title (for example, when the page's `<h1>` sits outside the content selector or readability strips it)
 - Text in UTF-8, whatever the page was served in: a page in another encoding (such as ISO-8859-1 or Shift_JIS) is decoded using its byte order mark, the `charset` in its `Content-Type` header, or its `<meta charset>`, the way browsers do; a page with none of these that isn't valid UTF-8 is read as windows-1252
-- Relative links to other crawled pages (within the allowed domain and path prefix); links to pages outside that scope are made absolute
-- Local image references (if images are enabled)
+- Relative links to other crawled pages (within the allowed domain and path prefix), whether the page wrote the link as relative or absolute, on either `http` or `https`; links to pages outside that scope, and links with a query string (such as `?q=search`), are made absolute
+- Local image references (if images are enabled); images that aren't downloaded keep their source as an absolute URL
 
 Example:
 
@@ -91,8 +91,8 @@ The file mixes two record kinds, distinguished by the `record_type` field:
 | `title` | Page title |
 | `content` | Full markdown content |
 | `headings` | Array of the page's headings as plain text: ATX and Setext headings and headings inside blockquotes and list items, not `#` lines inside code blocks |
-| `links` | Array of links found in the content |
-| `images` | Array of image URLs found in the content |
+| `links` | Array of the content's link targets as absolute URLs, in order: a link to another crawled page is its URL, not the `.md` path in `content`; a `#section` link is the page's URL with that fragment |
+| `images` | Array of the content's image sources as absolute URLs, in order: a downloaded image is its source URL, not the local path in `content` |
 | `content_hash` | SHA-256 hash of the content (used for incremental crawling) |
 | `crawled_at` | Timestamp of when the page was crawled |
 | `depth` | Crawl depth from the start URL |

@@ -64,7 +64,9 @@ func newCarryFixture(t *testing.T) *carryFixture {
 	aMD := mdPath("http://h/docs/a.html")
 	inRef := refFrom(aMD, filepath.Join(f.liveDir, "images", "a.png"))
 	f.outsideRef = refFrom(aMD, outside)
-	writeLive("http://h/docs/a.html", "# A\n![x]("+inRef+")\n", []string{inRef, "https://cdn.example/x.png", f.outsideRef})
+	// images holds source URLs, so the local refs to copy come from the content.
+	writeLive("http://h/docs/a.html", "# A\n![x]("+inRef+")\n![c](https://cdn.example/x.png)\n![o]("+f.outsideRef+")\n",
+		[]string{"http://h/img/a.png", "https://cdn.example/x.png", "http://h/outside.png"})
 	writeLive("http://h/docs/nofile.html", "# N\n", nil)
 	return f
 }
@@ -120,7 +122,7 @@ func TestCarryForward_PendingSkipsPagesWithAFreshRecord(t *testing.T) {
 	cf.note(unknown)
 
 	assert.Equal(t, 2, cf.carryable(f.om), "only pages the live corpus has")
-	f.om.RecordPageOutput("http://h/docs/nofile.html", []byte("# N2"), "N", 0, silentLogger())
+	f.om.RecordPageOutput("http://h/docs/nofile.html", []byte("# N2"), nil, nil, "N", 0, silentLogger())
 	assert.Equal(t, 1, cf.carryable(f.om), "a page fetched later in the run is not carried")
 
 	cf.carryAll(f.om, f.cp, f.siteCfg, f.stagedDir)

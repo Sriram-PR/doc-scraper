@@ -184,9 +184,9 @@ func newOpenOutputManager(t *testing.T, jsonl bool) (*OutputManager, string) {
 func TestOutputManager_UniquePages(t *testing.T) {
 	om, _ := newOpenOutputManager(t, true)
 	log := silentLogger()
-	om.RecordPageOutput("http://h/docs/a.html", []byte("# A"), "A", 0, log)
-	om.RecordPageOutput("http://h/docs/b.html", []byte("# B"), "B", 1, log)
-	om.RecordPageOutput("http://h/docs/a.html", []byte("# A2"), "A", 0, log)
+	om.RecordPageOutput("http://h/docs/a.html", []byte("# A"), nil, nil, "A", 0, log)
+	om.RecordPageOutput("http://h/docs/b.html", []byte("# B"), nil, nil, "B", 1, log)
+	om.RecordPageOutput("http://h/docs/a.html", []byte("# A2"), nil, nil, "A", 0, log)
 	gone, err := url.Parse("http://h/docs/b.html")
 	require.NoError(t, err)
 
@@ -196,7 +196,7 @@ func TestOutputManager_UniquePages(t *testing.T) {
 
 func TestOutputManager_UniquePagesWithoutJSONL(t *testing.T) {
 	om, _ := newOpenOutputManager(t, false)
-	om.RecordPageOutput("http://h/docs/a.html", []byte("# A"), "A", 0, silentLogger())
+	om.RecordPageOutput("http://h/docs/a.html", []byte("# A"), nil, nil, "A", 0, silentLogger())
 	assert.Equal(t, 1, om.UniquePages(nil))
 }
 
@@ -250,8 +250,8 @@ func TestFinalizeJSONL_DedupesEquivalentURLs(t *testing.T) {
 func TestRecordPageOutput_HeadingsFollowTheChunker(t *testing.T) {
 	om, _ := newOpenOutputManager(t, true)
 	md := "#\n\nIntro\n=====\n\n> ## Note\n\n~~~sh\n# comment\n~~~\n\n### [Installing Go](https://go.dev/doc/install)\n"
-	om.RecordPageOutput("http://h/docs/a.html", []byte(md), "A", 0, silentLogger())
-	om.RecordPageOutput("http://h/docs/b.html", []byte("No headings here."), "B", 0, silentLogger())
+	om.RecordPageOutput("http://h/docs/a.html", []byte(md), nil, nil, "A", 0, silentLogger())
+	om.RecordPageOutput("http://h/docs/b.html", []byte("No headings here."), nil, nil, "B", 0, silentLogger())
 
 	lines := readJSONLLines(t, om.jsonlFilePath)
 	require.Len(t, lines, 2)

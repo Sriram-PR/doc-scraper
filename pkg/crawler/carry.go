@@ -143,7 +143,8 @@ func (cf *carryForward) carry(u *url.URL, om *OutputManager, cp *process.Content
 		}
 		return false
 	}
-	for _, img := range rec.Images {
+	_, localImages := process.ExtractLinksAndImages(rec.Content)
+	for _, img := range localImages {
 		cf.copyImage(img, filepath.Dir(liveMD), stagedDir)
 	}
 	if !om.appendRaw(line) {

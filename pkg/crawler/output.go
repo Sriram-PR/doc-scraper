@@ -24,7 +24,6 @@ import (
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/config"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/models"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/parse"
-	"github.com/Sriram-PR/doc-scraper/v2/pkg/process"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/storage/index"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/utils"
 )
@@ -281,8 +280,9 @@ func (om *OutputManager) PagesSaved() int {
 }
 
 // RecordPageOutput emits a JSONL record for a saved page. markdownBytes is
-// passed through to avoid re-reading the file from disk.
-func (om *OutputManager) RecordPageOutput(finalURL string, markdownBytes []byte, pageTitle string, currentDepth int, taskLog *slog.Logger) {
+// passed through to avoid re-reading the file from disk; links and images are
+// its targets as absolute URLs.
+func (om *OutputManager) RecordPageOutput(finalURL string, markdownBytes []byte, links, images []string, pageTitle string, currentDepth int, taskLog *slog.Logger) {
 	om.pagesRecorded.Add(1)
 	crawledAtStr := time.Now().UTC().Format(time.RFC3339)
 
@@ -298,8 +298,6 @@ func (om *OutputManager) RecordPageOutput(finalURL string, markdownBytes []byte,
 				headings = append(headings, h.Text)
 			}
 		}
-		links, images := process.ExtractLinksAndImages(content)
-
 		pageJSONL := models.PageJSONL{
 			RecordType:  models.RecordTypePage,
 			URL:         finalURL,

@@ -1127,19 +1127,16 @@ func (c *Crawler) processSinglePageTask(workItem models.WorkItem, workerLog *slo
 		}
 	}
 
-	var tempSavedPath string
-	var tempMarkdownBytes []byte
-	var contentErr error
 	// pageTitle is already set from SelectMainContent above; savedContentPath is set on success.
-	tempSavedPath, tempMarkdownBytes, _, contentErr = c.contentProcessor.ProcessAndSaveContent(mainContent, pageTitle, finalURL, c.siteCfg, c.siteOutputDir, currentDepth, taskLog, taskCtx)
+	saved, contentErr := c.contentProcessor.ProcessAndSaveContent(mainContent, pageTitle, finalURL, c.siteCfg, c.siteOutputDir, currentDepth, taskLog, taskCtx)
 	if handleTaskError(contentErr) {
 		return
 	}
-	savedContentPath = tempSavedPath
+	savedContentPath = saved.Path
 
 	if savedContentPath != "" {
 		c.claimPath(savedContentPath, finalURL.String(), taskLog)
-		c.output.RecordPageOutput(finalURL.String(), tempMarkdownBytes, pageTitle, currentDepth, taskLog)
+		c.output.RecordPageOutput(finalURL.String(), saved.Markdown, saved.Links, saved.Images, pageTitle, currentDepth, taskLog)
 		c.savedCounter.Add(1)
 	}
 	// If execution reaches here, taskErr is still nil, indicating success.
