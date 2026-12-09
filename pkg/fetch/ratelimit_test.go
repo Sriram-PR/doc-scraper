@@ -101,3 +101,31 @@ func TestWithJitter_WithinTenPercent(t *testing.T) {
 		require.Less(t, got, d+d/10)
 	}
 }
+
+func TestApplyDelay_ZeroDelayReturnsAtOnceWithoutAPause(t *testing.T) {
+	rl := NewRateLimiter(0, testLogger())
+	start := time.Now()
+	rl.ApplyDelay(context.Background(), "example.com", 0)
+	assert.Less(t, time.Since(start), 50*time.Millisecond)
+}
+
+func TestApplyDelay_ZeroDelayWaitsOutAPause(t *testing.T) {
+	rl := NewRateLimiter(0, testLogger())
+	rl.PauseHost("example.com", time.Now().Add(300*time.Millisecond))
+	start := time.Now()
+	rl.ApplyDelay(context.Background(), "example.com", 0)
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond)
+
+	start = time.Now()
+	rl.ApplyDelay(context.Background(), "other.example", 0)
+	assert.Less(t, time.Since(start), 50*time.Millisecond, "other hosts are not paused")
+}
+
+func TestPauseHost_NeverShortensAPause(t *testing.T) {
+	rl := NewRateLimiter(0, testLogger())
+	rl.PauseHost("example.com", time.Now().Add(300*time.Millisecond))
+	rl.PauseHost("example.com", time.Now().Add(10*time.Millisecond))
+	start := time.Now()
+	rl.ApplyDelay(context.Background(), "example.com", 0)
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond)
+}

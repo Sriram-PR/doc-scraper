@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -489,4 +490,99 @@ func TestFetchWithRetry_CallerDeadlineStopsAtOnce(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotErrorIs(t, err, utils.ErrRetryFailed)
 	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 0},
+		{"8", 8 * time.Second},
+		{" 2 ", 2 * time.Second},
+		{"0", 0},
+		{"-5", 0},
+		{"soon", 0},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
+		{now.Add(-time.Minute).Format(http.TimeFormat), 0},
+	} {
+		h := http.Header{}
+		if tc.value != "" {
+			h.Set("Retry-After", tc.value)
+		}
+		assert.Equal(t, tc.want, retryAfter(h, now), "Retry-After %q", tc.value)
+	}
+}
+
+func retryAfterServer(t *testing.T, status int, value string) (*httptest.Server, *atomic.Int32, chan struct{}) {
+	t.Helper()
+	var attempts atomic.Int32
+	limited := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", value)
+			w.WriteHeader(status)
+			close(limited)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	return server, &attempts, limited
+}
+
+func retryAfterConfig(maxDelay time.Duration) *config.AppConfig {
+	return &config.AppConfig{MaxRetries: 2, InitialRetryDelay: 10 * time.Millisecond, MaxRetryDelay: maxDelay}
+}
+
+func TestFetchWithRetry_WaitsForRetryAfter(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			server, attempts, _ := retryAfterServer(t, status, "1")
+			fetcher := NewFetcher(testClient(), retryAfterConfig(5*time.Second), testLogger())
+			req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+			start := time.Now()
+			resp, err := fetcher.FetchWithRetry(req, context.Background())
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.GreaterOrEqual(t, time.Since(start), 950*time.Millisecond)
+			assert.Equal(t, int32(2), attempts.Load())
+		})
+	}
+}
+
+func TestFetchWithRetry_RetryAfterIsCappedAtMaxRetryDelay(t *testing.T) {
+	server, _, _ := retryAfterServer(t, http.StatusTooManyRequests, "100")
+	fetcher := NewFetcher(testClient(), retryAfterConfig(300*time.Millisecond), testLogger())
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	start := time.Now()
+	resp, err := fetcher.FetchWithRetry(req, context.Background())
+	require.NoError(t, err)
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond)
+	assert.Less(t, elapsed, 2*time.Second)
+}
+
+func TestFetchWithRetry_RetryAfterPausesTheHost(t *testing.T) {
+	server, _, limited := retryAfterServer(t, http.StatusTooManyRequests, "1")
+	rl := NewRateLimiter(0, testLogger())
+	fetcher := NewFetcher(testClient(), retryAfterConfig(5*time.Second), testLogger()).WithRateLimiter(rl)
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := fetcher.FetchWithRetry(req, context.Background())
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-limited
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	rl.ApplyDelay(context.Background(), req.URL.Hostname(), 0)
+	assert.GreaterOrEqual(t, time.Since(start), 800*time.Millisecond, "another worker waits out the host's Retry-After")
+	require.NoError(t, <-done)
 }

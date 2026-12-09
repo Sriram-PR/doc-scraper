@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/config"
@@ -26,6 +28,13 @@ type Fetcher struct {
 	client *http.Client
 	cfg    *config.AppConfig
 	log    *slog.Logger
+	hosts  *RateLimiter // paused on Retry-After; nil pauses only this request
+}
+
+// WithRateLimiter lets a server's Retry-After pause every request to its host.
+func (f *Fetcher) WithRateLimiter(rl *RateLimiter) *Fetcher {
+	f.hosts = rl
+	return f
 }
 
 func NewFetcher(client *http.Client, cfg *config.AppConfig, log *slog.Logger) *Fetcher {
@@ -40,14 +49,47 @@ func NewFetcher(client *http.Client, cfg *config.AppConfig, log *slog.Logger) *F
 // needs, so the CLI, the orchestrator, and the MCP server cannot drift apart in
 // how they configure the HTTP layer.
 func NewStack(cfg *config.AppConfig, log *slog.Logger) (*Fetcher, *RateLimiter) {
-	return NewFetcher(NewClient(cfg.HTTPClientSettings, log), cfg, log),
-		NewRateLimiter(cfg.DefaultDelayPerHost, log)
+	rl := NewRateLimiter(cfg.DefaultDelayPerHost, log)
+	return NewFetcher(NewClient(cfg.HTTPClientSettings, log), cfg, log).WithRateLimiter(rl), rl
+}
+
+// retryAfter reads a Retry-After header as delta-seconds or an HTTP date; 0
+// when absent, unparsable or not in the future.
+func retryAfter(h http.Header, now time.Time) time.Duration {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(min(secs, 24*3600)) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(t.Sub(now), 0)
+	}
+	return 0
+}
+
+// retryAfterPause returns how long a 429 or 503 asks to wait, capped at
+// limit, and pauses the response's host for that long.
+func (f *Fetcher) retryAfterPause(req *http.Request, resp *http.Response, limit time.Duration) time.Duration {
+	wait := min(retryAfter(resp.Header, time.Now()), limit)
+	if wait <= 0 {
+		return 0
+	}
+	if f.hosts != nil {
+		f.hosts.PauseHost(req.URL.Hostname(), time.Now().Add(wait))
+	}
+	return wait
 }
 
 // FetchWithRetry performs the request with exponential backoff and jitter for 5xx and 429 responses.
 func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.Response, error) { //nolint:gocyclo // retry logic with multiple error paths
 	var lastErr error
 	var currentResp *http.Response
+	var pause time.Duration
 
 	reqLog := f.log.With("url", req.URL.String())
 
@@ -74,7 +116,8 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 				delay = maxRetryDelay
 			}
 
-			finalDelay := withJitter(delay)
+			finalDelay := max(withJitter(delay), pause)
+			pause = 0
 
 			reqLog.Warn("Retrying request...", "attempt", attempt, "max_retries", maxRetries, "delay", finalDelay)
 
@@ -131,13 +174,17 @@ func (f *Fetcher) FetchWithRetry(req *http.Request, ctx context.Context) (*http.
 			return currentResp, nil
 
 		case statusCode >= 500:
-			resLog.Warn("Server error, retrying...")
+			if statusCode == http.StatusServiceUnavailable {
+				pause = f.retryAfterPause(req, currentResp, maxRetryDelay)
+			}
+			resLog.Warn("Server error, retrying...", "retry_after", pause)
 			lastErr = fmt.Errorf("%w: status %d %s", utils.ErrServerHTTPError, statusCode, currentResp.Status)
 			DrainAndClose(currentResp)
 			continue
 
 		case statusCode == http.StatusTooManyRequests:
-			resLog.Warn("Received 429 Too Many Requests, retrying...")
+			pause = f.retryAfterPause(req, currentResp, maxRetryDelay)
+			resLog.Warn("Received 429 Too Many Requests, retrying...", "retry_after", pause)
 			lastErr = fmt.Errorf("%w: status %d %s", utils.ErrClientHTTPError, statusCode, currentResp.Status)
 			DrainAndClose(currentResp)
 			continue
