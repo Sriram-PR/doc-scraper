@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -334,4 +335,83 @@ func TestExecuteCrawl_Latin1PageIsSavedAsUTF8(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(jsonl), "café naïve")
 	assert.NotContains(t, string(jsonl), "�")
+}
+
+func TestExecuteCrawl_RecoversFromTimeoutsResetsAndRateLimits(t *testing.T) {
+	var slowHits, resetHits, rlHits atomic.Int32
+	page := func(title string) string {
+		return fmt.Sprintf(`<html><head><title>%s</title></head><body><main><h1>%s</h1><p>Recovered page %s with enough words to save.</p></main></body></html>`, title, title, title)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `<html><head><title>Home</title></head><body><main><h1>Home</h1><p>Links to the flaky pages.</p><a href="/slow">s</a> <a href="/reset">r</a> <a href="/rl">l</a></main></body></html>`)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		if slowHits.Add(1) == 1 {
+			select {
+			case <-time.After(3 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		fmt.Fprint(w, page("Slow"))
+	})
+	mux.HandleFunc("/reset", func(w http.ResponseWriter, r *http.Request) {
+		body := page("Reset")
+		if resetHits.Add(1) == 1 {
+			conn, buf, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s", len(body), body[:len(body)/2])
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
+		}
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/rl", func(w http.ResponseWriter, r *http.Request) {
+		if rlHits.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprint(w, page("Limited"))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "out")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(fmt.Sprintf(`
+state_dir: '%s'
+output_base_dir: '%s'
+num_workers: 2
+max_retries: 2
+initial_retry_delay: 10ms
+max_retry_delay: 3s
+enable_jsonl_output: true
+http_client_settings:
+  allow_private_networks: true
+  timeout: 500ms
+sites:
+  fixture:
+    start_urls: ["%s/"]
+    allowed_domain: "%s"
+    content_selector: "main"
+    max_depth: 2
+`, filepath.ToSlash(filepath.Join(tmp, "state")), filepath.ToSlash(outDir), srv.URL, hostOnly(srv.URL))), 0o644))
+
+	require.Equal(t, 0, executeCrawl(cfgPath, "fixture", "error", pkglog.FormatText, "", false, false, false, false))
+
+	jsonl, err := os.ReadFile(filepath.Join(outDir, "fixture", "pages.jsonl"))
+	require.NoError(t, err)
+	for _, want := range []string{"Recovered page Slow", "Recovered page Reset", "Recovered page Limited"} {
+		assert.Contains(t, string(jsonl), want)
+	}
+	assert.Equal(t, int32(2), slowHits.Load())
+	assert.Equal(t, int32(2), resetHits.Load())
+	assert.Equal(t, int32(2), rlHits.Load())
 }

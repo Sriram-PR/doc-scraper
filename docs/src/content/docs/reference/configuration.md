@@ -83,9 +83,9 @@ sites:
 | `max_requests_per_host` | Integer | Maximum concurrent requests per host | `2` |
 | `output_base_dir` | String | Base directory for crawled content | `"./crawled_docs"` |
 | `state_dir` | String | Directory for crawl state: visited DBs, the search index, and per-site crawl locks | `"./crawler_state"` |
-| `max_retries` | Integer | Maximum retry attempts for HTTP requests. To disable retries, set this to `0` together with a non-zero `initial_retry_delay`; `max_retries: 0` on its own is treated as unset and falls back to the default | `3` |
+| `max_retries` | Integer | Maximum retry attempts for HTTP requests. To disable retries, set this to `0` together with a non-zero `initial_retry_delay`; `max_retries: 0` on its own is treated as unset and falls back to the default. Network errors, timeouts, connections dropped mid-page, 5xx and 429 responses are retried | `3` |
 | `initial_retry_delay` | Duration | Initial delay for retry backoff | `1s` |
-| `max_retry_delay` | Duration | Maximum delay for retry backoff | `30s` |
+| `max_retry_delay` | Duration | Maximum delay for retry backoff. A 429 or 503 with `Retry-After` pauses all requests to that host for the time it asks, up to this limit | `30s` |
 | `global_crawl_timeout` | Duration | Time limit for each site's crawl, in `crawl`, `watch` and the MCP `crawl_site` tool (with several sites, each gets the full limit). A crawl that runs out of time stops like an interrupted one: nothing is published, and `--resume` (or `crawl_site` with `incremental: true`) continues it | `0s` (no timeout) |
 | `per_page_timeout` | Duration | Timeout for processing a single page | `0s` (no timeout) |
 | `skip_images` | Boolean | Whether to skip downloading images. Image downloading is opt-in | `true` (skip) |
