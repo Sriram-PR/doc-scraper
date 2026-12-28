@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"log/slog"
+
+	"github.com/Sriram-PR/doc-scraper/v2/pkg/sitelock"
 )
 
 func newTestLogger() *slog.Logger {
@@ -1006,4 +1009,74 @@ func TestFinishJob_ReleasesBeforeFreeingSlot(t *testing.T) {
 	jm.FinishJob(job.ID)
 	assert.True(t, released)
 	assert.False(t, slotFreedFirst, "a waiting StartJob must not wake before the lock is released")
+}
+
+func writeLegacyJobs(t *testing.T, stateDir string, jobs ...*Job) []byte {
+	t.Helper()
+	data, err := json.MarshalIndent(&jobsFile{Version: jobsFileVersion, Jobs: jobs}, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, legacyJobsFilename), data, 0o644))
+	return data
+}
+
+func TestLegacyJobsAreImportedOnce(t *testing.T) {
+	dir := t.TempDir()
+	log := newTestLogger()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	legacy := writeLegacyJobs(t, dir,
+		&Job{ID: "old-done", SiteKey: "a", Status: JobStatusCompleted, Seq: 4, StartedAt: at, CompletedAt: at},
+		&Job{ID: "old-running", SiteKey: "b", Status: JobStatusRunning, Seq: 5, StartedAt: at},
+	)
+
+	jm1 := NewJobManager(dir, log)
+	defer jm1.Stop()
+	require.Len(t, jm1.ListJobs(), 2)
+	assert.Equal(t, JobStatusFailed, jm1.GetJob("old-running").Status)
+	assert.Equal(t, restartFailedMsg, jm1.GetJob("old-running").ErrorMessage)
+	assert.FileExists(t, filepath.Join(dir, jobsDirName, legacyMarker))
+
+	got, err := os.ReadFile(filepath.Join(dir, legacyJobsFilename))
+	require.NoError(t, err)
+	assert.Equal(t, legacy, got, "the legacy file is left as it was")
+
+	jm2 := NewJobManager(dir, log)
+	defer jm2.Stop()
+	assert.Empty(t, jm2.ListJobs(), "a second server does not import the legacy file again")
+}
+
+func TestNoLockingLeavesOtherServersAlone(t *testing.T) {
+	orig := lockFile
+	lockFile = func(string) (*sitelock.Lock, error) { return nil, sitelock.ErrUnsupported }
+	t.Cleanup(func() { lockFile = orig })
+
+	dir := t.TempDir()
+	jobs := filepath.Join(dir, jobsDirName)
+	require.NoError(t, os.MkdirAll(jobs, 0o755))
+	peer, err := json.Marshal(&jobsFile{Version: jobsFileVersion, Jobs: []*Job{{ID: "peer", SiteKey: "a", Status: JobStatusRunning, Seq: 1}}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(jobs, "peer.lock"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(jobs, "peer.json"), peer, 0o644))
+
+	var buf bytes.Buffer
+	jm := NewJobManager(dir, slog.New(slog.NewTextHandler(&buf, nil)))
+	defer jm.Stop()
+
+	assert.Empty(t, jm.ListJobs(), "nothing is adopted when liveness cannot be checked")
+	assert.FileExists(t, filepath.Join(jobs, "peer.json"))
+	assert.Contains(t, buf.String(), "file locking is not supported here; other MCP servers' jobs are left alone and earlier jobs are not carried over")
+
+	createTestJob(t, jm, "docs", false)
+	assert.Len(t, readJobsFile(t, jm.persistPath).Jobs, 1, "the server still persists its own jobs")
+}
+
+func TestNoLockingStillImportsLegacy(t *testing.T) {
+	orig := lockFile
+	lockFile = func(string) (*sitelock.Lock, error) { return nil, sitelock.ErrUnsupported }
+	t.Cleanup(func() { lockFile = orig })
+
+	dir := t.TempDir()
+	writeLegacyJobs(t, dir, &Job{ID: "old", SiteKey: "a", Status: JobStatusCompleted, Seq: 1})
+	jm := NewJobManager(dir, newTestLogger())
+	defer jm.Stop()
+	assert.NotNil(t, jm.GetJob("old"))
 }

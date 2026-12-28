@@ -33,7 +33,8 @@ const (
 
 const (
 	jobsDirName          = "mcp_jobs"
-	legacyJobsFilename   = "mcp_jobs.json" // one file for every server; imported, never written
+	legacyJobsFilename   = "mcp_jobs.json"    // one file for every server; imported, never written
+	legacyMarker         = ".legacy-imported" // in mcp_jobs/: the legacy file has been imported
 	jobsFileVersion      = 1
 	flushInterval        = 2 * time.Second
 	restartFailedMsg     = "MCP server restarted during crawl"
@@ -147,7 +148,7 @@ func NewJobManager(stateDir string, log *slog.Logger) *JobManager {
 	m.dir = filepath.Join(stateDir, jobsDirName)
 	m.id = uuid.New().String()
 	m.persistPath = filepath.Join(m.dir, m.id+".json")
-	m.start()
+	m.start(stateDir)
 	m.stopFlush = make(chan struct{})
 	m.flushDone = make(chan struct{})
 	go m.flushLoop()
@@ -167,18 +168,22 @@ type deadServer struct {
 
 // start takes this server's lock and adopts dead servers' jobs. Errors are
 // non-fatal: the server still runs and persists what it can.
-func (m *JobManager) start() {
+func (m *JobManager) start(stateDir string) {
 	if err := os.MkdirAll(m.dir, 0o755); err != nil {
 		m.warn("failed to create MCP jobs directory", "path", m.dir, "err", err)
 		return
 	}
 	var dead []deadServer
-	if l, err := lockFile(filepath.Join(m.dir, m.id+".lock")); err == nil {
+	switch l, err := lockFile(filepath.Join(m.dir, m.id+".lock")); {
+	case err == nil:
 		m.serverLock = l
 		dead = m.adoptDead()
-	} else {
+	case errors.Is(err, sitelock.ErrUnsupported):
+		m.warn("file locking is not supported here; other MCP servers' jobs are left alone and earlier jobs are not carried over", "path", m.dir)
+	default:
 		m.warn("failed to lock this MCP server's jobs file; other servers' jobs are left alone", "path", m.dir, "err", err)
 	}
+	m.importLegacy(stateDir)
 	m.pruneTerminalLocked()
 	if len(m.jobs) > 0 {
 		if err := m.write(); err != nil {
@@ -204,6 +209,25 @@ func (m *JobManager) start() {
 	if m.log != nil && len(m.jobs) > 0 {
 		m.log.Info("loaded MCP jobs", "count", len(m.jobs), "path", m.persistPath)
 	}
+}
+
+// importLegacy imports the pre-#152 single jobs file once per state_dir: only
+// the server that creates the marker imports it. The file stays for older
+// binaries.
+func (m *JobManager) importLegacy(stateDir string) {
+	legacy := filepath.Join(stateDir, legacyJobsFilename)
+	if _, err := os.Stat(legacy); err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(m.dir, legacyMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			m.warn("failed to mark legacy jobs file as imported", "err", err)
+		}
+		return
+	}
+	_ = f.Close()
+	m.mergeFile(legacy)
 }
 
 // adoptDead merges the jobs of every server whose lock it can take, and
