@@ -30,6 +30,24 @@ func createTestJob(t *testing.T, jm *JobManager, siteKey string, incremental boo
 	return job
 }
 
+// abandon stops jm's flusher and drops its server lock without a final flush,
+// as a crash would. Do not call Stop on jm afterwards.
+func abandon(t *testing.T, jm *JobManager) {
+	t.Helper()
+	close(jm.stopFlush)
+	<-jm.flushDone
+	require.NoError(t, jm.serverLock.Unlock())
+}
+
+func readJobsFile(t *testing.T, path string) jobsFile {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var file jobsFile
+	require.NoError(t, json.Unmarshal(data, &file))
+	return file
+}
+
 func TestNewJobManager(t *testing.T) {
 	jm := NewJobManager("", nil)
 	require.NotNil(t, jm)
@@ -370,14 +388,14 @@ func TestPersistence_RoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm1 := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm1 := NewJobManager(dir, log)
 	job1 := createTestJob(t, jm1, "docs", true)
 	jm1.UpdateStatus(job1.ID, JobStatusCompleted, "")
 	job2 := createTestJob(t, jm1, "other", false)
 	jm1.UpdateStatus(job2.ID, JobStatusFailed, "bad thing")
 	jm1.Stop()
 
-	jm2 := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm2 := NewJobManager(dir, log)
 	defer jm2.Stop()
 
 	got1 := jm2.GetJob(job1.ID)
@@ -396,14 +414,14 @@ func TestPersistence_RestartFailsInFlightJobs(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm1 := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm1 := NewJobManager(dir, log)
 	pending := createTestJob(t, jm1, "site-a", false)
 	running := createTestJob(t, jm1, "site-b", false)
 	jm1.UpdateStatus(running.ID, JobStatusRunning, "")
 	jm1.UpdateProgress(running.ID, 7, 100)
 	jm1.Stop()
 
-	jm2 := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm2 := NewJobManager(dir, log)
 	defer jm2.Stop()
 
 	gotPending := jm2.GetJob(pending.ID)
@@ -429,21 +447,20 @@ func TestPersistence_AtomicWrite(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm := NewJobManager(dir, log)
 	defer jm.Stop()
 
 	createTestJob(t, jm, "docs", false)
 
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(filepath.Join(dir, jobsDirName))
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "a temp file was left behind after the flush")
-	assert.Equal(t, jobsFilename, entries[0].Name())
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.ElementsMatch(t, []string{jm.id + ".json", jm.id + ".lock"}, names, "a temp file was left behind after the flush")
 
-	// And the canonical file must exist with valid JSON.
-	data, err := os.ReadFile(filepath.Join(dir, jobsFilename))
-	require.NoError(t, err)
-	var file jobsFile
-	require.NoError(t, json.Unmarshal(data, &file))
+	file := readJobsFile(t, jm.persistPath)
 	assert.Equal(t, jobsFileVersion, file.Version)
 	assert.Len(t, file.Jobs, 1)
 }
@@ -452,12 +469,12 @@ func TestPersistence_ProgressIsDebounced(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm := NewJobManager(dir, log)
 	job := createTestJob(t, jm, "docs", false)
 
 	// CreateJob already wrote the file once. Capture mtime, then issue
 	// many progress updates and confirm no immediate write.
-	path := filepath.Join(dir, jobsFilename)
+	path := jm.persistPath
 	st0, err := os.Stat(path)
 	require.NoError(t, err)
 
@@ -484,7 +501,7 @@ func TestPersistence_MissingFileIsFresh(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm := NewJobManager(dir, log)
 	defer jm.Stop()
 	assert.Empty(t, jm.ListJobs())
 
@@ -508,7 +525,7 @@ func TestPersistence_ConcurrentWritesSafe(t *testing.T) {
 	dir := t.TempDir()
 	log := newTestLogger()
 
-	jm := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm := NewJobManager(dir, log)
 	defer jm.Stop()
 
 	const workers = 8
@@ -538,32 +555,77 @@ func TestPersistence_ConcurrentWritesSafe(t *testing.T) {
 
 	// Force a flush and verify the file parses.
 	jm.Stop()
-	data, err := os.ReadFile(filepath.Join(dir, jobsFilename))
+	data, err := os.ReadFile(jm.persistPath)
 	require.NoError(t, err)
 	var file jobsFile
 	require.NoError(t, json.Unmarshal(data, &file))
 	assert.Len(t, file.Jobs, maxTerminalJobs)
 }
 
-func TestPersistence_LoadIgnoresGarbage(t *testing.T) {
+func TestPersistence_DeadServerGarbageIsDropped(t *testing.T) {
 	dir := t.TempDir()
-	log := newTestLogger()
-	path := filepath.Join(dir, jobsFilename)
-	require.NoError(t, os.WriteFile(path, []byte("{not json"), 0o644))
+	jobs := filepath.Join(dir, jobsDirName)
+	require.NoError(t, os.MkdirAll(jobs, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(jobs, "dead.lock"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(jobs, "dead.json"), []byte("{not json"), 0o644))
 
-	// Should not panic; should start with no jobs and overwrite on next flush.
-	jm := NewJobManager(filepath.Join(dir, jobsFilename), log)
+	jm := NewJobManager(dir, newTestLogger())
 	defer jm.Stop()
 	assert.Empty(t, jm.ListJobs())
+	assert.NoFileExists(t, filepath.Join(jobs, "dead.json"))
+	assert.NoFileExists(t, filepath.Join(jobs, "dead.lock"))
+}
 
-	createTestJob(t, jm, "docs", false)
-	jm.Stop()
+func TestTwoServersKeepTheirOwnJobs(t *testing.T) {
+	dir := t.TempDir()
+	log := newTestLogger()
 
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	var file jobsFile
-	require.NoError(t, json.Unmarshal(data, &file))
-	assert.Len(t, file.Jobs, 1)
+	jm1 := NewJobManager(dir, log)
+	defer jm1.Stop()
+	running := createTestJob(t, jm1, "docs", false)
+	jm1.UpdateStatus(running.ID, JobStatusRunning, "")
+
+	jm2 := NewJobManager(dir, log)
+	defer jm2.Stop()
+	assert.Empty(t, jm2.ListJobs(), "a live server's jobs are not adopted or shown")
+	other := createTestJob(t, jm2, "other", false)
+
+	assert.Equal(t, JobStatusRunning, jm1.GetJob(running.ID).Status)
+	f1 := readJobsFile(t, jm1.persistPath)
+	require.Len(t, f1.Jobs, 1)
+	assert.Equal(t, running.ID, f1.Jobs[0].ID)
+	assert.Equal(t, JobStatusRunning, f1.Jobs[0].Status, "the second server did not fail the first one's job on disk")
+	f2 := readJobsFile(t, jm2.persistPath)
+	require.Len(t, f2.Jobs, 1)
+	assert.Equal(t, other.ID, f2.Jobs[0].ID)
+}
+
+func TestCrashedServerJobsAreAdopted(t *testing.T) {
+	dir := t.TempDir()
+	log := newTestLogger()
+
+	jm1 := NewJobManager(dir, log)
+	done := createTestJob(t, jm1, "a", false)
+	jm1.UpdateStatus(done.ID, JobStatusCompleted, "")
+	running := createTestJob(t, jm1, "b", false)
+	jm1.UpdateStatus(running.ID, JobStatusRunning, "")
+	deadJSON, deadLock := jm1.persistPath, filepath.Join(jm1.dir, jm1.id+".lock")
+	abandon(t, jm1)
+
+	jm2 := NewJobManager(dir, log)
+	defer jm2.Stop()
+
+	assert.Equal(t, JobStatusCompleted, jm2.GetJob(done.ID).Status)
+	got := jm2.GetJob(running.ID)
+	require.NotNil(t, got)
+	assert.Equal(t, JobStatusFailed, got.Status)
+	assert.Equal(t, restartFailedMsg, got.ErrorMessage)
+	assert.Len(t, readJobsFile(t, jm2.persistPath).Jobs, 2, "adopted jobs are written to the new server's file")
+	assert.NoFileExists(t, deadJSON)
+	assert.NoFileExists(t, deadLock)
+
+	fresh := createTestJob(t, jm2, "c", false)
+	assert.Greater(t, fresh.Seq, got.Seq, "numbering resumes above adopted jobs")
 }
 
 // forceTiedTimestamps simulates a clock too coarse to separate CreateJob calls,
@@ -666,7 +728,11 @@ func TestSeqResumesAfterReload(t *testing.T) {
 
 // Jobs persisted before Seq existed unmarshal to 0; ordering must stay total.
 func TestLegacyJobsWithoutSeqStillOrderTotally(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "jobs.json")
+	stateDir := t.TempDir()
+	jobsDir := filepath.Join(stateDir, jobsDirName)
+	require.NoError(t, os.MkdirAll(jobsDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(jobsDir, "old.lock"), nil, 0o644))
+	path := filepath.Join(jobsDir, "old.json")
 	legacy := `{"version":1,"jobs":[
 		{"id":"aaa","site_key":"a","status":"completed","started_at":"2026-08-30T12:00:00Z","completed_at":"2026-08-30T12:00:00Z"},
 		{"id":"bbb","site_key":"b","status":"completed","started_at":"2026-08-30T12:00:00Z","completed_at":"2026-08-30T12:00:00Z"},
@@ -675,7 +741,7 @@ func TestLegacyJobsWithoutSeqStillOrderTotally(t *testing.T) {
 
 	var want []string
 	for run := range 50 {
-		m := NewJobManager(path, nil)
+		m := NewJobManager(stateDir, nil)
 		jobs := m.ListJobs()
 		sortJobsNewestFirst(jobs)
 		got := make([]string, len(jobs))

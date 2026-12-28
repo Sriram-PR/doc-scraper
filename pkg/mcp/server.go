@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -97,10 +96,7 @@ func NewServer(cfg *ServerConfig) (*Server, error) {
 	}
 
 	logEntry := cfg.Logger.With("component", "mcp")
-	var jobsPath string
-	if cfg.AppConfig.StateDir != "" {
-		jobsPath = filepath.Join(cfg.AppConfig.StateDir, jobsFilename)
-	} else {
+	if cfg.AppConfig.StateDir == "" {
 		logEntry.Warn("state_dir is empty; MCP jobs will not persist across restarts")
 	}
 	idx, err := index.OpenAt(cfg.AppConfig.StateDir, cfg.AppConfig.CrawlHistoryRetention, logEntry)
@@ -111,7 +107,7 @@ func NewServer(cfg *ServerConfig) (*Server, error) {
 		mcpServer:  mcpServer,
 		cfg:        cfg,
 		log:        logEntry,
-		jobManager: NewJobManager(jobsPath, logEntry),
+		jobManager: NewJobManager(cfg.AppConfig.StateDir, logEntry),
 		idx:        idx,
 	}
 

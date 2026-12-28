@@ -397,8 +397,7 @@ func TestRunCrawlJob_AllowShrinkPublishesTransientLoss(t *testing.T) {
 
 func TestCrawlSite_ForeignLockIsAnErrorWithoutAJob(t *testing.T) {
 	s, _, _, _ := newCrawlJobServer(t, "docs")
-	jobsPath := filepath.Join(t.TempDir(), "mcp_jobs.json")
-	s.jobManager = NewJobManager(jobsPath, nil)
+	s.jobManager = NewJobManager(t.TempDir(), nil)
 	t.Cleanup(s.jobManager.Stop)
 
 	held, err := sitelock.TryLock(s.cfg.AppConfig.StateDir, "docs", nil)
@@ -409,7 +408,7 @@ func TestCrawlSite_ForeignLockIsAnErrorWithoutAJob(t *testing.T) {
 	require.True(t, res.IsError)
 	assert.Contains(t, errText(t, res), fmt.Sprintf("site 'docs' is being crawled by another process (pid %d); try again after it finishes", os.Getpid()))
 	assert.Empty(t, s.jobManager.ListJobs())
-	assert.NoFileExists(t, jobsPath)
+	assert.NoFileExists(t, s.jobManager.persistPath)
 	waitForSiteReleased(t, s, "docs")
 }
 

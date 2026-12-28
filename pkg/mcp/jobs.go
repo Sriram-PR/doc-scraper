@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/crawler"
+	"github.com/Sriram-PR/doc-scraper/v2/pkg/sitelock"
 	"github.com/Sriram-PR/doc-scraper/v2/pkg/utils"
 )
 
@@ -30,7 +32,8 @@ const (
 )
 
 const (
-	jobsFilename         = "mcp_jobs.json"
+	jobsDirName          = "mcp_jobs"
+	legacyJobsFilename   = "mcp_jobs.json" // one file for every server; imported, never written
 	jobsFileVersion      = 1
 	flushInterval        = 2 * time.Second
 	restartFailedMsg     = "MCP server restarted during crawl"
@@ -40,6 +43,9 @@ const (
 	// never pruned.
 	maxTerminalJobs = 100
 )
+
+// lockFile is swapped by tests.
+var lockFile = sitelock.TryLockFile
 
 func isTerminalStatus(s JobStatus) bool {
 	return s == JobStatusCompleted || s == JobStatusFailed || s == JobStatusCancelled
@@ -106,7 +112,12 @@ type JobManager struct {
 	// store still open.
 	workers map[string]*siteWorker
 
-	persistPath string // empty disables persistence
+	// Each server writes only its own file and holds its lock for its
+	// lifetime, so a starting server can tell a live peer from a dead one.
+	dir         string // <state_dir>/mcp_jobs; empty disables persistence
+	id          string
+	persistPath string // <dir>/<id>.json
+	serverLock  *sitelock.Lock
 	log         *slog.Logger
 
 	seq atomic.Uint64 // monotonic creation counter; see Job.Seq
@@ -117,54 +128,133 @@ type JobManager struct {
 	flushDone chan struct{}
 }
 
-// NewJobManager returns a JobManager. With an empty persistPath the manager is
-// purely in-memory. With a path it loads existing jobs (in-flight ones reload
-// as failed) and persists state changes; state mutations flush immediately while
-// UpdateProgress is debounced. Callers must Stop() during shutdown to drain the
-// background flusher.
-func NewJobManager(persistPath string, log *slog.Logger) *JobManager {
+// NewJobManager returns a JobManager. With an empty stateDir the manager is
+// purely in-memory. Otherwise it persists to its own file under
+// <stateDir>/mcp_jobs, adopting the jobs of servers that died (in-flight ones
+// as failed). State mutations flush immediately while UpdateProgress is
+// debounced. Callers must Stop() during shutdown to drain the background
+// flusher and release the server lock.
+func NewJobManager(stateDir string, log *slog.Logger) *JobManager {
 	m := &JobManager{
-		jobs:        make(map[string]*Job),
-		bysite:      make(map[string]string),
-		workers:     make(map[string]*siteWorker),
-		persistPath: persistPath,
-		log:         log,
+		jobs:    make(map[string]*Job),
+		bysite:  make(map[string]string),
+		workers: make(map[string]*siteWorker),
+		log:     log,
 	}
-	if persistPath == "" {
+	if stateDir == "" {
 		return m
 	}
-	m.load()
+	m.dir = filepath.Join(stateDir, jobsDirName)
+	m.id = uuid.New().String()
+	m.persistPath = filepath.Join(m.dir, m.id+".json")
+	m.start()
 	m.stopFlush = make(chan struct{})
 	m.flushDone = make(chan struct{})
 	go m.flushLoop()
 	return m
 }
 
-// load reads the persisted jobs and reclassifies in-flight ones as Failed.
-// Errors are non-fatal; a missing file is normal on first run.
-func (m *JobManager) load() {
-	data, err := os.ReadFile(m.persistPath)
+func (m *JobManager) warn(msg string, args ...any) {
+	if m.log != nil {
+		m.log.Warn(msg, args...)
+	}
+}
+
+type deadServer struct {
+	id   string
+	lock *sitelock.Lock
+}
+
+// start takes this server's lock and adopts dead servers' jobs. Errors are
+// non-fatal: the server still runs and persists what it can.
+func (m *JobManager) start() {
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		m.warn("failed to create MCP jobs directory", "path", m.dir, "err", err)
+		return
+	}
+	var dead []deadServer
+	if l, err := lockFile(filepath.Join(m.dir, m.id+".lock")); err == nil {
+		m.serverLock = l
+		dead = m.adoptDead()
+	} else {
+		m.warn("failed to lock this MCP server's jobs file; other servers' jobs are left alone", "path", m.dir, "err", err)
+	}
+	m.pruneTerminalLocked()
+	if len(m.jobs) > 0 {
+		if err := m.write(); err != nil {
+			m.warn("failed to write jobs file", "err", err)
+			for _, d := range dead {
+				_ = d.lock.Unlock()
+			}
+			return
+		}
+	}
+	// The JSON goes first: a process that locks the lock file before it is
+	// removed then finds nothing to adopt.
+	for _, d := range dead {
+		if err := os.Remove(filepath.Join(m.dir, d.id+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.warn("failed to remove adopted jobs file", "server", d.id, "err", err)
+			_ = d.lock.Unlock()
+			continue
+		}
+		if err := d.lock.Remove(); err != nil {
+			m.warn("failed to remove adopted server lock", "server", d.id, "err", err)
+		}
+	}
+	if m.log != nil && len(m.jobs) > 0 {
+		m.log.Info("loaded MCP jobs", "count", len(m.jobs), "path", m.persistPath)
+	}
+}
+
+// adoptDead merges the jobs of every server whose lock it can take, and
+// returns those locks still held.
+func (m *JobManager) adoptDead() []deadServer {
+	entries, err := os.ReadDir(m.dir)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) && m.log != nil {
-			m.log.Warn("failed to read jobs file", "path", m.persistPath, "err", err)
+		m.warn("failed to list MCP jobs directory", "path", m.dir, "err", err)
+		return nil
+	}
+	var dead []deadServer
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".lock")
+		if !ok || e.IsDir() || id == m.id {
+			continue
+		}
+		l, err := lockFile(filepath.Join(m.dir, e.Name()))
+		if err != nil {
+			continue // alive (ErrLocked), or unknowable: leave it alone
+		}
+		m.mergeFile(filepath.Join(m.dir, id+".json"))
+		dead = append(dead, deadServer{id: id, lock: l})
+	}
+	return dead
+}
+
+// mergeFile adds the jobs in path, reclassifying in-flight ones as failed:
+// their server is gone. A job already known by ID keeps the copy in memory.
+func (m *JobManager) mergeFile(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			m.warn("failed to read jobs file", "path", path, "err", err)
 		}
 		return
 	}
 	var file jobsFile
 	if err := json.Unmarshal(data, &file); err != nil {
-		if m.log != nil {
-			m.log.Warn("failed to parse jobs file", "path", m.persistPath, "err", err)
-		}
+		m.warn("failed to parse jobs file", "path", path, "err", err)
 		return
 	}
 	now := time.Now().UTC()
-	// Shared already-cancelled context: loaded jobs are terminal and only need
+	// Shared already-cancelled context: adopted jobs are terminal and only need
 	// a non-nil ctx for GetContext.
 	deadCtx, deadCancel := context.WithCancel(context.Background())
 	deadCancel()
-	var maxSeq uint64
 	for _, job := range file.Jobs {
 		if job == nil || job.ID == "" {
+			continue
+		}
+		if _, ok := m.jobs[job.ID]; ok {
 			continue
 		}
 		if job.Status == JobStatusPending || job.Status == JobStatusRunning {
@@ -177,16 +267,11 @@ func (m *JobManager) load() {
 		job.ctx = deadCtx //nolint:fatcontext // shared dead context, see above
 		job.cancel = deadCancel
 		m.jobs[job.ID] = job
-		if job.Seq > maxSeq {
-			maxSeq = job.Seq
+		// Resume numbering above adopted jobs so a new job cannot sort below
+		// one already on disk.
+		if job.Seq > m.seq.Load() {
+			m.seq.Store(job.Seq)
 		}
-	}
-	// Resume numbering above the loaded jobs so a restart cannot hand out a
-	// sequence that sorts below jobs already on disk.
-	m.seq.Store(maxSeq)
-	m.pruneTerminalLocked()
-	if m.log != nil {
-		m.log.Info("loaded MCP jobs", "count", len(m.jobs), "path", m.persistPath)
 	}
 }
 
@@ -278,6 +363,14 @@ func (m *JobManager) flush() {
 	if m.persistPath == "" {
 		return
 	}
+	if err := m.write(); err != nil {
+		m.warn("failed to write jobs file", "err", err)
+		return
+	}
+	m.dirty.Store(false)
+}
+
+func (m *JobManager) write() error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
 
@@ -287,25 +380,12 @@ func (m *JobManager) flush() {
 
 	data, err := json.MarshalIndent(&file, "", "  ")
 	if err != nil {
-		if m.log != nil {
-			m.log.Warn("failed to marshal jobs", "err", err)
-		}
-		return
+		return fmt.Errorf("marshal jobs: %w", err)
 	}
-
-	if err := os.MkdirAll(filepath.Dir(m.persistPath), 0o755); err != nil {
-		if m.log != nil {
-			m.log.Warn("failed to create state dir for jobs file", "err", err)
-		}
-		return
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		return fmt.Errorf("create jobs directory: %w", err)
 	}
-	if err := utils.WriteFileAtomic(m.persistPath, data, 0o644); err != nil {
-		if m.log != nil {
-			m.log.Warn("failed to write jobs file", "err", err)
-		}
-		return
-	}
-	m.dirty.Store(false)
+	return utils.WriteFileAtomic(m.persistPath, data, 0o644)
 }
 
 func (m *JobManager) flushLoop() {
@@ -324,7 +404,8 @@ func (m *JobManager) flushLoop() {
 	}
 }
 
-// Stop halts the background flusher and performs a final flush. Idempotent.
+// Stop halts the background flusher, performs a final flush and releases the
+// server lock, so the next server to start adopts this one's jobs. Idempotent.
 func (m *JobManager) Stop() {
 	if m.persistPath == "" || m.stopFlush == nil {
 		return
@@ -336,6 +417,9 @@ func (m *JobManager) Stop() {
 		<-m.flushDone
 	}
 	m.flush()
+	if m.serverLock != nil {
+		_ = m.serverLock.Unlock()
+	}
 }
 
 // CreateJob returns the existing pending/running job for siteKey if one exists,
