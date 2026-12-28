@@ -45,8 +45,11 @@ const (
 	maxTerminalJobs = 100
 )
 
-// lockFile is swapped by tests.
-var lockFile = sitelock.TryLockFile
+// lockFile and writeFile are swapped by tests.
+var (
+	lockFile  = sitelock.TryLockFile
+	writeFile = utils.WriteFileAtomic
+)
 
 func isTerminalStatus(s JobStatus) bool {
 	return s == JobStatusCompleted || s == JobStatusFailed || s == JobStatusCancelled
@@ -124,6 +127,7 @@ type JobManager struct {
 	seq atomic.Uint64 // monotonic creation counter; see Job.Seq
 
 	flushMu   sync.Mutex // serializes disk writes; never held with mu
+	stopOnce  sync.Once
 	dirty     atomic.Bool
 	stopFlush chan struct{}
 	flushDone chan struct{}
@@ -183,11 +187,14 @@ func (m *JobManager) start(stateDir string) {
 	default:
 		m.warn("failed to lock this MCP server's jobs file; other servers' jobs are left alone", "path", m.dir, "err", err)
 	}
-	m.importLegacy(stateDir)
+	claimedLegacy := m.importLegacy(stateDir)
 	m.pruneTerminalLocked()
 	if len(m.jobs) > 0 {
 		if err := m.write(); err != nil {
 			m.warn("failed to write jobs file", "err", err)
+			if claimedLegacy {
+				_ = os.Remove(filepath.Join(m.dir, legacyMarker))
+			}
 			for _, d := range dead {
 				_ = d.lock.Unlock()
 			}
@@ -211,23 +218,29 @@ func (m *JobManager) start(stateDir string) {
 	}
 }
 
-// importLegacy imports the pre-#152 single jobs file once per state_dir: only
-// the server that creates the marker imports it. The file stays for older
-// binaries.
-func (m *JobManager) importLegacy(stateDir string) {
+// importLegacy imports the old single jobs file once per state_dir: only the
+// server that creates the marker imports it, and reports whether it did. The
+// file stays for older binaries.
+func (m *JobManager) importLegacy(stateDir string) bool {
 	legacy := filepath.Join(stateDir, legacyJobsFilename)
 	if _, err := os.Stat(legacy); err != nil {
-		return
+		return false
 	}
-	f, err := os.OpenFile(filepath.Join(m.dir, legacyMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	marker := filepath.Join(m.dir, legacyMarker)
+	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			m.warn("failed to mark legacy jobs file as imported", "err", err)
 		}
-		return
+		return false
 	}
 	_ = f.Close()
-	m.mergeFile(legacy)
+	if err := m.mergeFile(legacy); err != nil {
+		m.warn("failed to read jobs file", "path", legacy, "err", err)
+		_ = os.Remove(marker)
+		return false
+	}
+	return true
 }
 
 // adoptDead merges the jobs of every server whose lock it can take, and
@@ -248,26 +261,31 @@ func (m *JobManager) adoptDead() []deadServer {
 		if err != nil {
 			continue // alive (ErrLocked), or unknowable: leave it alone
 		}
-		m.mergeFile(filepath.Join(m.dir, id+".json"))
+		if err := m.mergeFile(filepath.Join(m.dir, id+".json")); err != nil {
+			m.warn("failed to read jobs file; leaving it for a later server", "server", id, "err", err)
+			_ = l.Unlock()
+			continue
+		}
 		dead = append(dead, deadServer{id: id, lock: l})
 	}
 	return dead
 }
 
 // mergeFile adds the jobs in path, reclassifying in-flight ones as failed:
-// their server is gone. A job already known by ID keeps the copy in memory.
-func (m *JobManager) mergeFile(path string) {
+// their server is gone. A job already known by ID keeps the copy in memory. A
+// missing or unparsable file adds nothing; only a failed read is an error.
+func (m *JobManager) mergeFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			m.warn("failed to read jobs file", "path", path, "err", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		return
+		return err
 	}
 	var file jobsFile
 	if err := json.Unmarshal(data, &file); err != nil {
 		m.warn("failed to parse jobs file", "path", path, "err", err)
-		return
+		return nil
 	}
 	now := time.Now().UTC()
 	// Shared already-cancelled context: adopted jobs are terminal and only need
@@ -297,6 +315,7 @@ func (m *JobManager) mergeFile(path string) {
 			m.seq.Store(job.Seq)
 		}
 	}
+	return nil
 }
 
 // viewLocked returns a copy of job with live counters filled in, so readers
@@ -409,7 +428,7 @@ func (m *JobManager) write() error {
 	if err := os.MkdirAll(m.dir, 0o755); err != nil {
 		return fmt.Errorf("create jobs directory: %w", err)
 	}
-	return utils.WriteFileAtomic(m.persistPath, data, 0o644)
+	return writeFile(m.persistPath, data, 0o644)
 }
 
 func (m *JobManager) flushLoop() {
@@ -434,16 +453,16 @@ func (m *JobManager) Stop() {
 	if m.persistPath == "" || m.stopFlush == nil {
 		return
 	}
-	select {
-	case <-m.stopFlush:
-	default:
+	// Once only: after the unlock another server may adopt and delete this
+	// server's file, and a second flush would leave an orphan no one adopts.
+	m.stopOnce.Do(func() {
 		close(m.stopFlush)
 		<-m.flushDone
-	}
-	m.flush()
-	if m.serverLock != nil {
-		_ = m.serverLock.Unlock()
-	}
+		m.flush()
+		if m.serverLock != nil {
+			_ = m.serverLock.Unlock()
+		}
+	})
 }
 
 // CreateJob returns the existing pending/running job for siteKey if one exists,

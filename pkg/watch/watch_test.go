@@ -93,7 +93,7 @@ func TestStateManager(t *testing.T) {
 	assert.Equal(t, int64(100), state2.PagesSaved)
 }
 
-// The #152 reproduction: two watch processes on one state_dir.
+// Two watch processes on one state_dir.
 func TestStateManager_TwoManagersKeepEachOthersSites(t *testing.T) {
 	dir := t.TempDir()
 	a := NewStateManager(dir, discardLog())

@@ -1080,3 +1080,46 @@ func TestNoLockingStillImportsLegacy(t *testing.T) {
 	defer jm.Stop()
 	assert.NotNil(t, jm.GetJob("old"))
 }
+
+func TestStop_SecondCallDoesNotRecreateAnAdoptedFile(t *testing.T) {
+	dir := t.TempDir()
+	log := newTestLogger()
+	jm1 := NewJobManager(dir, log)
+	createTestJob(t, jm1, "docs", false)
+	jm1.Stop()
+
+	jm2 := NewJobManager(dir, log)
+	defer jm2.Stop()
+	require.NoFileExists(t, jm1.persistPath, "jm2 adopted and removed jm1's file")
+
+	jm1.Stop()
+	assert.NoFileExists(t, jm1.persistPath, "a repeated Stop must not write an orphaned file")
+}
+
+func TestUnreadableDeadServerFileIsKept(t *testing.T) {
+	dir := t.TempDir()
+	jobs := filepath.Join(dir, jobsDirName)
+	require.NoError(t, os.MkdirAll(filepath.Join(jobs, "dead.json"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(jobs, "dead.lock"), nil, 0o644))
+
+	jm := NewJobManager(dir, newTestLogger())
+	defer jm.Stop()
+	assert.DirExists(t, filepath.Join(jobs, "dead.json"), "history that could not be read is not deleted")
+	assert.FileExists(t, filepath.Join(jobs, "dead.lock"), "so a later server can try again")
+}
+
+func TestLegacyImportIsRetriedWhenItsWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	writeLegacyJobs(t, dir, &Job{ID: "old", SiteKey: "a", Status: JobStatusCompleted, Seq: 1})
+
+	orig := writeFile
+	writeFile = func(string, []byte, os.FileMode) error { return errors.New("disk full") }
+	jm1 := NewJobManager(dir, newTestLogger())
+	writeFile = orig
+	abandon(t, jm1)
+	assert.NoFileExists(t, filepath.Join(dir, jobsDirName, legacyMarker))
+
+	jm2 := NewJobManager(dir, newTestLogger())
+	defer jm2.Stop()
+	assert.NotNil(t, jm2.GetJob("old"), "the next server imports the legacy file")
+}
