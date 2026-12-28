@@ -27,6 +27,8 @@ A fresh (non-`--resume`) crawl never touches the existing corpus while it runs. 
 
 While a site is being crawled, doc-scraper holds a lock on `<state_dir>/<sanitized_site_key>.lock`, so a second crawl of the site fails instead of overwriting the first one's files. The lock is released when the crawl ends or its process dies; the file stays and is safe to leave in place. If the state directory's filesystem doesn't support file locks (some network mounts), the crawl logs a warning and runs without the lock.
 
+Each `mcp-server` keeps its crawl jobs in `<state_dir>/mcp_jobs/<id>.json` and holds `<id>.lock` while it runs, so several servers can share a `state_dir`; each lists only its own jobs. A server that starts after another has exited or crashed takes over that server's jobs and marks any it left unfinished as failed. An `mcp_jobs.json` from an earlier version is imported once and no longer updated. Without file lock support, a server leaves other servers' jobs alone and doesn't carry its own jobs across a restart.
+
 ## File names
 
 Each page is saved at a path built from its URL path below `allowed_path_prefix`:

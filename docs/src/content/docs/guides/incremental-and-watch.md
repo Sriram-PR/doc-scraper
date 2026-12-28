@@ -50,11 +50,13 @@ Days must be whole (`1.5d` is rejected; write `1d12h`), and the interval must be
 
 ### State Persistence
 
-Watch mode persists state to `<state_dir>/watch_state.json`, tracking:
-- Last run time for each site
+Watch mode keeps each site's state in its own file, `<state_dir>/watch/<site>.json`, tracking:
+- Last run time
 - Success/failure status
 - Pages saved, re-checked but unchanged, and failed in the last run
 - Error messages (if any)
+
+Several `watch` processes can share a `state_dir`: each site's file is written only by the process crawling it, and every process reads the files before deciding what is due, so a site another process just crawled is not crawled again. A `watch_state.json` from an earlier version is imported on first start and no longer updated.
 
 This allows the scheduler to resume correctly after restarts, only running sites when their interval has elapsed. A failed run (the site was unreachable, every page failed, or the run was kept back for losing pages) is retried after 15 minutes instead of a full interval, or after the interval if that is shorter.
 
