@@ -95,6 +95,12 @@ func (s *Scheduler) runDueSites() {
 		return
 	}
 
+	s.crawl(dueSites)
+}
+
+// crawl runs dueSites in one orchestrator. Each site is re-checked once its
+// lock is held, since dueSites may be stale by then.
+func (s *Scheduler) crawl(dueSites []string) {
 	s.log.Info(fmt.Sprintf("Running crawl for %d due sites: %v", len(dueSites), dueSites))
 	s.setInFlight(dueSites, true)
 
@@ -102,7 +108,8 @@ func (s *Scheduler) runDueSites() {
 	// reuse the persisted visited DB instead of wiping it.
 	orch := orchestrate.NewOrchestrator(s.ctx, s.appCfg, dueSites, true, s.log).
 		WithIndex(s.idx).
-		OnSiteDone(s.siteDone)
+		OnSiteDone(s.siteDone).
+		SkipIf(s.notDue)
 
 	s.wg.Add(1)
 	go func() {
@@ -119,6 +126,9 @@ func (s *Scheduler) siteDone(result orchestrate.SiteResult) {
 	case result.Busy:
 		s.log.Info(fmt.Sprintf("Skipping %s: %v; it runs on a later tick", result.SiteKey, result.Error))
 		return
+	case result.Skipped:
+		s.log.Info(fmt.Sprintf("Skipping %s: another process just crawled it", result.SiteKey))
+		return
 	case s.ctx.Err() != nil && errors.Is(result.Error, context.Canceled):
 		s.log.Info(fmt.Sprintf("Crawl for %s interrupted by shutdown; it runs again on the next start", result.SiteKey))
 		return
@@ -133,6 +143,12 @@ func (s *Scheduler) siteDone(result orchestrate.SiteResult) {
 	}
 	s.setInFlight([]string{result.SiteKey}, false)
 	s.logNextRun()
+}
+
+// notDue reports whether siteKey stopped being due since it was picked, for
+// instance because another watch process just crawled it.
+func (s *Scheduler) notDue(siteKey string) bool {
+	return !s.stateManager.ShouldRun(siteKey, s.interval)
 }
 
 func (s *Scheduler) setInFlight(keys []string, on bool) {

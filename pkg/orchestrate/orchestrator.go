@@ -24,6 +24,7 @@ type SiteResult struct {
 	Error          error
 	Refused        bool // finished but kept back; Error is a *crawler.LossyCrawlError
 	Busy           bool // another crawl holds the site's lock; Error is a *sitelock.BusyError
+	Skipped        bool // no longer due once its lock was taken (SkipIf); not crawled
 	Failures       crawler.Failures
 	PagesSaved     int64
 	PagesUnchanged int64
@@ -47,6 +48,7 @@ type Orchestrator struct {
 	idx             *index.Index
 	allowShrink     bool
 	onSiteDone      func(SiteResult)
+	skipIf          func(string) bool
 }
 
 // WithIndex attaches a crawl-history index shared across every per-site
@@ -62,11 +64,25 @@ func (o *Orchestrator) WithAllowShrink(allow bool) *Orchestrator {
 	return o
 }
 
-// OnSiteDone registers fn to run as each site's crawl ends, before Run
-// returns. Calls for different sites may overlap.
+// OnSiteDone registers fn to run once per site as its crawl ends, before Run
+// returns and, when the site's lock was taken, before it is released. Calls
+// for different sites may overlap.
 func (o *Orchestrator) OnSiteDone(fn func(SiteResult)) *Orchestrator {
 	o.onSiteDone = fn
 	return o
+}
+
+// SkipIf registers fn to run once each site's lock is held; if it returns true
+// the site is not crawled and its result is Skipped.
+func (o *Orchestrator) SkipIf(fn func(siteKey string) bool) *Orchestrator {
+	o.skipIf = fn
+	return o
+}
+
+func (o *Orchestrator) notify(r SiteResult) {
+	if o.onSiteDone != nil {
+		o.onSiteDone(r)
+	}
 }
 
 // NewOrchestrator creates a new orchestrator for parallel site crawling. The
@@ -104,9 +120,6 @@ func (o *Orchestrator) Run() []SiteResult {
 		go func(key string) {
 			defer wg.Done()
 			result := o.crawlSite(key)
-			if o.onSiteDone != nil {
-				o.onSiteDone(result)
-			}
 			o.resultsMu.Lock()
 			o.results = append(o.results, result)
 			o.resultsMu.Unlock()
@@ -132,6 +145,7 @@ func (o *Orchestrator) crawlSite(siteKey string) SiteResult {
 		result.Error = fmt.Errorf("site '%s' not found in configuration", siteKey)
 		result.Success = false
 		o.log.Error(fmt.Sprintf("Site '%s' not found in configuration", siteKey))
+		o.notify(result)
 		return result
 	}
 
@@ -145,10 +159,30 @@ func (o *Orchestrator) crawlSite(siteKey string) SiteResult {
 			o.log.Error(fmt.Sprintf("Failed to lock site '%s': %v", siteKey, err))
 		}
 		result.Duration = time.Since(startTime)
+		o.notify(result)
 		return result
 	}
-	// Deferred before the store's Close, so it runs after it.
 	defer func() { _ = lock.Unlock() }()
+
+	if o.skipIf != nil && o.skipIf(siteKey) {
+		result.Skipped = true
+		result.Duration = time.Since(startTime)
+		o.log.Info(fmt.Sprintf("Skipping site '%s': it is no longer due", siteKey))
+	} else {
+		result = o.crawlLocked(siteKey, siteCfg, lock, startTime)
+	}
+	// Before the deferred Unlock, so a process that takes the lock next sees
+	// what this run recorded.
+	o.notify(result)
+	return result
+}
+
+// crawlLocked crawls siteKey while the caller holds its lock. Its deferred
+// closes run before the caller's OnSiteDone and Unlock.
+func (o *Orchestrator) crawlLocked(siteKey string, siteCfg *config.SiteConfig, lock *sitelock.Lock, startTime time.Time) SiteResult {
+	result := SiteResult{
+		SiteKey: siteKey,
+	}
 
 	siteCtx, siteCancel := crawler.WithCrawlTimeout(o.ctx, o.appCfg.GlobalCrawlTimeout)
 	defer siteCancel()
@@ -239,6 +273,9 @@ func (o *Orchestrator) logSummary(totalDuration time.Duration) {
 			}
 			if r.Busy {
 				status = "BUSY"
+			}
+			if r.Skipped {
+				status = "SKIPPED"
 			}
 			failCount++
 		} else {

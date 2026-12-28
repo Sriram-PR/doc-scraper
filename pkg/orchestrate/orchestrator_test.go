@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,4 +201,48 @@ func TestRun_GlobalCrawlTimeoutStopsEachSite(t *testing.T) {
 		require.ErrorIs(t, r.Error, context.DeadlineExceeded, r.SiteKey)
 		assert.Contains(t, r.Error.Error(), "crawl timed out after 300ms (global_crawl_timeout)", r.SiteKey)
 	}
+}
+
+func TestRun_SkipIfSkipsWithoutCrawling(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `<html><head><title>P</title></head><body><main><p>Skip test page.</p></main></body></html>`)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := lockTestConfig(t, srv)
+
+	var asked []string
+	results := NewOrchestrator(context.Background(), cfg, []string{"fixture"}, false, silentLogger()).
+		SkipIf(func(k string) bool { asked = append(asked, k); return true }).
+		Run()
+
+	require.Len(t, results, 1)
+	r := results[0]
+	assert.True(t, r.Skipped)
+	assert.False(t, r.Success)
+	require.NoError(t, r.Error)
+	assert.Equal(t, []string{"fixture"}, asked)
+	assert.Zero(t, hits.Load(), "a skipped site is not fetched")
+
+	l, err := sitelock.TryLock(cfg.StateDir, "fixture", nil)
+	require.NoError(t, err, "the lock is released after a skip")
+	require.NoError(t, l.Unlock())
+}
+
+func TestRun_OnSiteDoneRunsWhileTheLockIsHeld(t *testing.T) {
+	cfg := lockTestConfig(t, pageServer(t))
+	var busyInside error
+	results := NewOrchestrator(context.Background(), cfg, []string{"fixture"}, false, silentLogger()).
+		OnSiteDone(func(r SiteResult) {
+			l, err := sitelock.TryLock(cfg.StateDir, r.SiteKey, nil)
+			if err == nil {
+				_ = l.Unlock()
+			}
+			busyInside = err
+		}).Run()
+
+	require.Len(t, results, 1)
+	require.True(t, results[0].Success, "%v", results[0].Error)
+	require.ErrorIs(t, busyInside, sitelock.ErrBusy, "OnSiteDone runs before the site lock is released")
 }

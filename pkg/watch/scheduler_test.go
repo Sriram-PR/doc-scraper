@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,4 +336,50 @@ func TestSiteDone_ReportsTheFinishedSiteAsNext(t *testing.T) {
 	s.siteDone(orchestrate.SiteResult{SiteKey: "a", Success: true})
 	assert.Contains(t, buf.String(), "Next crawl: a in ")
 	assert.Equal(t, []string(nil), s.getDueSites())
+}
+
+func TestNotDue_SeesARunRecordedByAnotherProcess(t *testing.T) {
+	cfg := &config.AppConfig{StateDir: t.TempDir()}
+	s := NewScheduler(cfg, []string{"x"}, time.Hour, discardLog())
+	assert.False(t, s.notDue("x"))
+
+	other := NewStateManager(cfg.StateDir, discardLog())
+	require.NoError(t, other.Record("x", true, PageCounts{Saved: 1}, ""))
+	assert.True(t, s.notDue("x"))
+}
+
+func TestSiteDone_SkippedSiteLeavesStateUntouched(t *testing.T) {
+	var buf bytes.Buffer
+	cfg := &config.AppConfig{StateDir: t.TempDir()}
+	s := NewScheduler(cfg, []string{"x"}, time.Hour, slog.New(slog.NewTextHandler(&buf, nil)))
+	s.setInFlight([]string{"x"}, true)
+
+	s.siteDone(orchestrate.SiteResult{SiteKey: "x", Skipped: true})
+
+	_, ok := s.stateManager.GetSiteState("x")
+	assert.False(t, ok, "a skipped site records nothing")
+	assert.False(t, s.isInFlight("x"))
+	assert.Contains(t, buf.String(), "Skipping x: another process just crawled it")
+}
+
+func TestCrawl_SiteRecordedSinceItWasPickedIsSkipped(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `<html><head><title>R</title></head><body><main><p>Recheck page.</p></main></body></html>`)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := schedulerConfig(t, srv.URL)
+	s := NewScheduler(cfg, []string{"fixture"}, time.Hour, discardLog())
+
+	other := NewStateManager(cfg.StateDir, discardLog())
+	require.NoError(t, other.Record("fixture", true, PageCounts{Saved: 7}, ""))
+
+	s.crawl([]string{"fixture"})
+	s.wg.Wait()
+
+	assert.Zero(t, hits.Load(), "a site another process recorded after it was picked is not crawled")
+	st, ok := s.stateManager.GetSiteState("fixture")
+	require.True(t, ok)
+	assert.Equal(t, int64(7), st.PagesSaved, "the other process's record is left as it was")
 }
