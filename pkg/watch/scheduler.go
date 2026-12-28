@@ -50,7 +50,7 @@ func NewScheduler(appCfg *config.AppConfig, siteKeys []string, interval time.Dur
 		siteKeys:     siteKeys,
 		interval:     interval,
 		log:          log,
-		stateManager: NewStateManager(appCfg.StateDir),
+		stateManager: NewStateManager(appCfg.StateDir, log),
 		inFlight:     make(map[string]bool),
 		ctx:          ctx,
 		cancel:       cancel,
@@ -127,9 +127,8 @@ func (s *Scheduler) siteDone(result orchestrate.SiteResult) {
 	if result.Error != nil {
 		errorMsg = result.Error.Error()
 	}
-	s.stateManager.UpdateSiteState(result.SiteKey, result.Success,
-		PageCounts{Saved: result.PagesSaved, Unchanged: result.PagesUnchanged, Failed: result.PagesFailed}, errorMsg)
-	if err := s.stateManager.Save(); err != nil {
+	if err := s.stateManager.Record(result.SiteKey, result.Success,
+		PageCounts{Saved: result.PagesSaved, Unchanged: result.PagesUnchanged, Failed: result.PagesFailed}, errorMsg); err != nil {
 		s.log.Error(fmt.Sprintf("Failed to save watch state: %v", err))
 	}
 	s.setInFlight([]string{result.SiteKey}, false)

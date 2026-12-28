@@ -68,12 +68,9 @@ func TestGetDueSites(t *testing.T) {
 	cfg := &config.AppConfig{StateDir: t.TempDir()}
 	s := NewScheduler(cfg, []string{"fresh", "recent", "stale"}, time.Hour, discardLog())
 
-	s.stateManager.UpdateSiteState("recent", true, PageCounts{Saved: 5}, "")
-	s.stateManager.UpdateSiteState("stale", true, PageCounts{Saved: 5}, "")
-	st, ok := s.stateManager.GetSiteState("stale")
-	require.True(t, ok)
-	st.LastRunTime = time.Now().Add(-2 * time.Hour)
-	s.stateManager.state.Sites["stale"] = st
+	require.NoError(t, s.stateManager.Record("recent", true, PageCounts{Saved: 5}, ""))
+	require.NoError(t, s.stateManager.Record("stale", true, PageCounts{Saved: 5}, ""))
+	backdate(t, s.stateManager, "stale", 2*time.Hour)
 
 	due := s.getDueSites()
 	assert.ElementsMatch(t, []string{"fresh", "stale"}, due, "never-run and overdue sites are due; recent is not")
@@ -82,7 +79,7 @@ func TestGetDueSites(t *testing.T) {
 func TestSchedulerRunAndStop(t *testing.T) {
 	cfg := &config.AppConfig{StateDir: t.TempDir()}
 	s := NewScheduler(cfg, []string{"quiet"}, time.Hour, discardLog()).WithIndex(nil)
-	s.stateManager.UpdateSiteState("quiet", true, PageCounts{Saved: 1}, "")
+	require.NoError(t, s.stateManager.Record("quiet", true, PageCounts{Saved: 1}, ""))
 
 	done := make(chan error, 1)
 	go func() { done <- s.Run() }()
@@ -117,7 +114,7 @@ func TestRunDueSites_CrawlsAndPersistsState(t *testing.T) {
 	assert.True(t, state.LastRunSuccess)
 	assert.Positive(t, state.PagesSaved)
 
-	_, err := os.Stat(filepath.Join(cfg.StateDir, stateFileName))
+	_, err := os.Stat(filepath.Join(cfg.StateDir, siteStateDirName, "fixture.json"))
 	require.NoError(t, err, "watch state persisted to disk")
 
 	assert.Empty(t, s.getDueSites(), "freshly crawled site is no longer due")
@@ -227,7 +224,7 @@ func TestLogScheduleAndNextRun(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	cfg := &config.AppConfig{StateDir: t.TempDir()}
 	s := NewScheduler(cfg, []string{"seen", "unseen"}, time.Hour, log)
-	s.stateManager.UpdateSiteState("seen", false, PageCounts{Saved: 3}, "boom")
+	require.NoError(t, s.stateManager.Record("seen", false, PageCounts{Saved: 3}, "boom"))
 
 	s.logSchedule()
 	out := buf.String()
@@ -276,8 +273,8 @@ func TestRunDueSites_SavesEachSiteWhenItFinishes(t *testing.T) {
 
 	s.runDueSites()
 	require.Eventually(t, func() bool {
-		b, err := os.ReadFile(filepath.Join(cfg.StateDir, stateFileName))
-		return err == nil && strings.Contains(string(b), `"quick"`)
+		_, err := os.Stat(filepath.Join(cfg.StateDir, siteStateDirName, "quick.json"))
+		return err == nil
 	}, 10*time.Second, 10*time.Millisecond, "quick's state is saved while fixture still runs")
 	assert.Empty(t, s.getDueSites(), "fixture is in flight and quick was just recorded")
 
@@ -313,7 +310,7 @@ func TestLogNextRun_SkipsInFlightSites(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	cfg := &config.AppConfig{StateDir: t.TempDir()}
 	s := NewScheduler(cfg, []string{"busy", "idle"}, time.Hour, log)
-	s.stateManager.UpdateSiteState("idle", true, PageCounts{Saved: 1}, "")
+	require.NoError(t, s.stateManager.Record("idle", true, PageCounts{Saved: 1}, ""))
 	s.setInFlight([]string{"busy"}, true)
 
 	s.logNextRun()
