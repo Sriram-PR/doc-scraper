@@ -77,7 +77,7 @@ func TestTryLock_UnreadablePIDGivesBusyWithoutPID(t *testing.T) {
 
 func TestTryLock_UnsupportedFilesystemWarnsAndProceeds(t *testing.T) {
 	orig := tryLockFile
-	tryLockFile = func(*os.File) error { return errUnsupported }
+	tryLockFile = func(*os.File) error { return ErrUnsupported }
 	t.Cleanup(func() { tryLockFile = orig })
 
 	var buf bytes.Buffer
@@ -150,4 +150,52 @@ func TestTryLock_HeldByOtherProcessReleasedOnKill(t *testing.T) {
 		_ = l.Unlock()
 		return true
 	}, 10*time.Second, 50*time.Millisecond, "the OS releases a killed holder's lock")
+}
+
+func TestTryLockFile_SecondAttemptIsLocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.lock")
+	first, err := TryLockFile(path)
+	require.NoError(t, err)
+
+	_, err = TryLockFile(path)
+	require.ErrorIs(t, err, ErrLocked)
+
+	require.NoError(t, first.Unlock())
+	again, err := TryLockFile(path)
+	require.NoError(t, err)
+	require.NoError(t, again.Unlock())
+}
+
+func TestTryLockFile_UnsupportedIsReturnedWithoutLogging(t *testing.T) {
+	orig := tryLockFile
+	tryLockFile = func(*os.File) error { return ErrUnsupported }
+	t.Cleanup(func() { tryLockFile = orig })
+
+	_, err := TryLockFile(filepath.Join(t.TempDir(), "server.lock"))
+	require.ErrorIs(t, err, ErrUnsupported)
+}
+
+func TestTryLockFile_WritesPID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.lock")
+	l, err := TryLockFile(path)
+	require.NoError(t, err)
+	defer func() { _ = l.Unlock() }()
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("%d\n", os.Getpid()), string(data))
+}
+
+func TestRemove_DeletesTheFileAndFreesTheLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dead.lock")
+	l, err := TryLockFile(path)
+	require.NoError(t, err)
+
+	require.NoError(t, l.Remove())
+	assert.NoFileExists(t, path)
+	require.NoError(t, l.Remove(), "a second Remove finds nothing and succeeds")
+
+	again, err := TryLockFile(path)
+	require.NoError(t, err)
+	require.NoError(t, again.Unlock())
 }

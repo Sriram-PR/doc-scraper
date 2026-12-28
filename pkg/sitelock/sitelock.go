@@ -35,8 +35,10 @@ func (e *BusyError) Error() string {
 func (e *BusyError) Is(target error) bool { return target == ErrBusy }
 
 var (
-	errLocked      = errors.New("lock held elsewhere")
-	errUnsupported = errors.New("file locking unsupported")
+	// ErrLocked means another holder, possibly in this process, has the lock.
+	ErrLocked = errors.New("lock held elsewhere")
+	// ErrUnsupported means the filesystem cannot lock files.
+	ErrUnsupported = errors.New("file locking unsupported")
 )
 
 // tryLockFile is swapped by tests.
@@ -46,8 +48,30 @@ var tryLockFile = platformTryLock
 // holds nothing.
 type Lock struct {
 	site string
+	path string
 	mu   sync.Mutex
 	f    *os.File
+}
+
+// TryLockFile takes the lock at path without waiting and writes this
+// process's pid into it. It returns ErrLocked when another holder has it,
+// including one in this process, and ErrUnsupported when the filesystem
+// cannot lock.
+func TryLockFile(path string) (*Lock, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := tryLockFile(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := writePID(f); err != nil {
+		_ = platformUnlock(f)
+		_ = f.Close()
+		return nil, err
+	}
+	return &Lock{path: path, f: f}, nil
 }
 
 // TryLock takes siteKey's crawl lock without waiting. It returns a *BusyError
@@ -60,30 +84,19 @@ func TryLock(stateDir, siteKey string, log *slog.Logger) (*Lock, error) {
 		return nil, fmt.Errorf("creating state dir for site '%s' lock: %w", siteKey, err)
 	}
 	path := filepath.Join(stateDir, utils.SanitizeFilename(siteKey)+".lock")
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("opening crawl lock for site '%s': %w", siteKey, err)
-	}
-	switch err := tryLockFile(f); {
+	l, err := TryLockFile(path)
+	switch {
 	case err == nil:
-	case errors.Is(err, errLocked):
-		pid := readPID(f)
-		_ = f.Close()
-		return nil, &BusyError{Site: siteKey, PID: pid}
-	case errors.Is(err, errUnsupported):
-		_ = f.Close()
+		l.site = siteKey
+		return l, nil
+	case errors.Is(err, ErrLocked):
+		return nil, &BusyError{Site: siteKey, PID: readPIDFile(path)}
+	case errors.Is(err, ErrUnsupported):
 		log.Warn(fmt.Sprintf("file locking is not supported on %s; concurrent crawls of site '%s' are not prevented", stateDir, siteKey))
 		return &Lock{site: siteKey}, nil
 	default:
-		_ = f.Close()
 		return nil, fmt.Errorf("locking crawl lock for site '%s': %w", siteKey, err)
 	}
-	if err := writePID(f); err != nil {
-		_ = platformUnlock(f)
-		_ = f.Close()
-		return nil, fmt.Errorf("writing crawl lock for site '%s': %w", siteKey, err)
-	}
-	return &Lock{site: siteKey, f: f}, nil
 }
 
 func (l *Lock) Site() string { return l.site }
@@ -104,6 +117,21 @@ func (l *Lock) Unlock() error {
 	return err
 }
 
+// Remove releases the lock and deletes its file. Only for locks whose owner is
+// gone for good; site locks are never removed (see Unlock).
+func (l *Lock) Remove() error {
+	if err := l.Unlock(); err != nil {
+		return err
+	}
+	if l.path == "" {
+		return nil
+	}
+	if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func writePID(f *os.File) error {
 	if err := f.Truncate(0); err != nil {
 		return err
@@ -112,7 +140,12 @@ func writePID(f *os.File) error {
 	return err
 }
 
-func readPID(f *os.File) int {
+func readPIDFile(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
 	buf := make([]byte, 32)
 	n, _ := f.ReadAt(buf, 0)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
